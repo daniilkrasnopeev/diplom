@@ -1,0 +1,4070 @@
+EmployeesForm.cs
+
+using System;
+using System.Data;
+using System.Data.SqlClient;
+using System.Security.Cryptography;
+using System.Windows.Forms;
+
+namespace AutoDetailingApp
+{
+    public partial class EmployeesForm : Form
+    {
+        private const string ConnStr =
+            @"Server=localhost;Database=AutoDetailing;Trusted_Connection=True;";
+
+        private const int DefaultIterations = 100000;
+
+        private int? _selectedUserId = null;
+        private bool _internalLoading = false;
+
+        public EmployeesForm()
+        {
+            InitializeComponent();
+
+            StartPosition = FormStartPosition.CenterParent;
+            Text = "Сотрудники";
+
+            InitPasswordBoxes();
+            LoadRoles();
+            LoadEmployees();
+            ClearForm();
+        }
+
+        private void InitPasswordBoxes()
+        {
+            txtPassword.UseSystemPasswordChar = true;
+            txtPasswordConfirm.UseSystemPasswordChar = true;
+        }
+
+        private void LoadRoles()
+        {
+            const string sql = @"
+SELECT Id, Name
+FROM dbo.Role
+ORDER BY Name;";
+
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            using (var da = new SqlDataAdapter(cmd))
+            {
+                var dt = new DataTable();
+                da.Fill(dt);
+
+                cbRole.DisplayMember = "Name";
+                cbRole.ValueMember = "Id";
+                cbRole.DataSource = dt;
+            }
+        }
+
+        private void LoadEmployees()
+        {
+            const string sql = @"
+SELECT
+    Id,
+    FullName,
+    Login,
+    CASE WHEN IsActive = 1 THEN N'Работает' ELSE N'Уволен' END AS StatusText
+FROM dbo.[User]
+ORDER BY FullName;";
+
+            cbEmployee.Items.Clear();
+
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            {
+                con.Open();
+
+                using (var reader = cmd.ExecuteReader())
+                {
+                    while (reader.Read())
+                    {
+                        cbEmployee.Items.Add(new EmployeeItem
+                        {
+                            Id = Convert.ToInt32(reader["Id"]),
+                            FullName = reader["FullName"].ToString(),
+                            Login = reader["Login"].ToString(),
+                            StatusText = reader["StatusText"].ToString()
+                        });
+                    }
+                }
+            }
+
+            cbEmployee.SelectedIndex = -1;
+        }
+
+        private void cbEmployee_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            if (_internalLoading) return;
+
+            if (!(cbEmployee.SelectedItem is EmployeeItem item))
+            {
+                ClearForm();
+                return;
+            }
+
+            LoadEmployee(item.Id);
+        }
+
+        private void LoadEmployee(int userId)
+        {
+            const string sql = @"
+SELECT TOP 1
+    Id,
+    FullName,
+    Login,
+    RoleId,
+    IsActive
+FROM dbo.[User]
+WHERE Id = @id;";
+
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            {
+                cmd.Parameters.AddWithValue("@id", userId);
+                con.Open();
+
+                using (var reader = cmd.ExecuteReader())
+                {
+                    if (!reader.Read())
+                    {
+                        MessageBox.Show("Сотрудник не найден.");
+                        return;
+                    }
+
+                    _internalLoading = true;
+
+                    _selectedUserId = userId;
+                    txtFullName.Text = reader["FullName"].ToString();
+                    txtLogin.Text = reader["Login"].ToString();
+
+                    if (reader["RoleId"] != DBNull.Value)
+                        cbRole.SelectedValue = Convert.ToInt32(reader["RoleId"]);
+
+                    bool isActive = reader["IsActive"] != DBNull.Value && Convert.ToBoolean(reader["IsActive"]);
+                    chkFired.Checked = !isActive;
+
+                    txtPassword.Clear();
+                    txtPasswordConfirm.Clear();
+
+                    _internalLoading = false;
+                }
+            }
+        }
+
+        private void btnAdd_Click(object sender, EventArgs e)
+        {
+            cbEmployee.SelectedIndex = -1;
+            ClearForm();
+            txtFullName.Focus();
+        }
+
+        private void ClearForm()
+        {
+            _internalLoading = true;
+
+            _selectedUserId = null;
+            txtFullName.Clear();
+            txtLogin.Clear();
+            txtPassword.Clear();
+            txtPasswordConfirm.Clear();
+            chkFired.Checked = false;
+
+            if (cbRole.Items.Count > 0)
+                cbRole.SelectedIndex = 0;
+
+            _internalLoading = false;
+        }
+
+        private void btnSave_Click(object sender, EventArgs e)
+        {
+            try
+            {
+                string fullName = txtFullName.Text.Trim();
+                string login = txtLogin.Text.Trim();
+                string password = txtPassword.Text;
+                string passwordConfirm = txtPasswordConfirm.Text;
+                bool isActive = !chkFired.Checked;
+
+                if (string.IsNullOrWhiteSpace(fullName))
+                    throw new Exception("Введите ФИО сотрудника.");
+
+                if (string.IsNullOrWhiteSpace(login))
+                    throw new Exception("Введите логин.");
+
+                if (cbRole.SelectedValue == null)
+                    throw new Exception("Выберите роль.");
+
+                int roleId = Convert.ToInt32(cbRole.SelectedValue);
+
+                bool isNewUser = !_selectedUserId.HasValue;
+
+                if (isNewUser && string.IsNullOrWhiteSpace(password))
+                    throw new Exception("Для нового сотрудника нужно задать пароль.");
+
+                if (!string.IsNullOrWhiteSpace(password) || !string.IsNullOrWhiteSpace(passwordConfirm))
+                {
+                    if (password != passwordConfirm)
+                        throw new Exception("Пароли не совпадают.");
+                }
+
+                using (var con = new SqlConnection(ConnStr))
+                {
+                    con.Open();
+
+                    using (var tr = con.BeginTransaction())
+                    {
+                        try
+                        {
+                            EnsureUniqueLogin(con, tr, login, _selectedUserId);
+
+                            int userId;
+
+                            if (isNewUser)
+                            {
+                                userId = InsertUser(con, tr, fullName, login, roleId, isActive);
+                            }
+                            else
+                            {
+                                userId = _selectedUserId.Value;
+                                UpdateUser(con, tr, userId, fullName, login, roleId, isActive);
+                            }
+
+                            if (!string.IsNullOrWhiteSpace(password))
+                            {
+                                UpdatePassword(con, tr, userId, password);
+                            }
+
+                            tr.Commit();
+
+                            MessageBox.Show("Сотрудник сохранён.", "Готово",
+                                MessageBoxButtons.OK, MessageBoxIcon.Information);
+
+                            LoadEmployees();
+
+                            SelectEmployeeInCombo(userId);
+                        }
+                        catch
+                        {
+                            tr.Rollback();
+                            throw;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка сохранения сотрудника:\n" + ex.Message,
+                    "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void EnsureUniqueLogin(SqlConnection con, SqlTransaction tr, string login, int? currentUserId)
+        {
+            const string sql = @"
+SELECT TOP 1 Id
+FROM dbo.[User]
+WHERE Login = @login
+  AND (@currentUserId IS NULL OR Id <> @currentUserId);";
+
+            using (var cmd = new SqlCommand(sql, con, tr))
+            {
+                cmd.Parameters.AddWithValue("@login", login);
+                cmd.Parameters.AddWithValue("@currentUserId",
+                    currentUserId.HasValue ? (object)currentUserId.Value : DBNull.Value);
+
+                object v = cmd.ExecuteScalar();
+                if (v != null && v != DBNull.Value)
+                    throw new Exception("Сотрудник с таким логином уже существует.");
+            }
+        }
+
+        private int InsertUser(SqlConnection con, SqlTransaction tr,
+            string fullName, string login, int roleId, bool isActive)
+        {
+            const string sql = @"
+INSERT INTO dbo.[User] (FullName, Login, RoleId, IsActive, PasswordHash, PasswordSalt, PasswordIterations)
+VALUES (@fullName, @login, @roleId, @isActive, N'', NULL, @iterations);
+SELECT SCOPE_IDENTITY();";
+
+            using (var cmd = new SqlCommand(sql, con, tr))
+            {
+                cmd.Parameters.AddWithValue("@fullName", fullName);
+                cmd.Parameters.AddWithValue("@login", login);
+                cmd.Parameters.AddWithValue("@roleId", roleId);
+                cmd.Parameters.AddWithValue("@isActive", isActive);
+                cmd.Parameters.AddWithValue("@iterations", DefaultIterations);
+
+                return Convert.ToInt32(cmd.ExecuteScalar());
+            }
+        }
+
+        private void UpdateUser(SqlConnection con, SqlTransaction tr,
+            int userId, string fullName, string login, int roleId, bool isActive)
+        {
+            const string sql = @"
+UPDATE dbo.[User]
+SET FullName = @fullName,
+    Login = @login,
+    RoleId = @roleId,
+    IsActive = @isActive
+WHERE Id = @id;";
+
+            using (var cmd = new SqlCommand(sql, con, tr))
+            {
+                cmd.Parameters.AddWithValue("@id", userId);
+                cmd.Parameters.AddWithValue("@fullName", fullName);
+                cmd.Parameters.AddWithValue("@login", login);
+                cmd.Parameters.AddWithValue("@roleId", roleId);
+                cmd.Parameters.AddWithValue("@isActive", isActive);
+
+                cmd.ExecuteNonQuery();
+            }
+        }
+
+        private void UpdatePassword(SqlConnection con, SqlTransaction tr, int userId, string password)
+        {
+            byte[] salt = new byte[16];
+            using (var rng = RandomNumberGenerator.Create())
+            {
+                rng.GetBytes(salt);
+            }
+
+            byte[] hashBytes;
+            using (var pbkdf2 = new Rfc2898DeriveBytes(password, salt, DefaultIterations, HashAlgorithmName.SHA256))
+            {
+                hashBytes = pbkdf2.GetBytes(32);
+            }
+
+            string hashB64 = Convert.ToBase64String(hashBytes);
+
+            const string sql = @"
+UPDATE dbo.[User]
+SET PasswordHash = @hash,
+    PasswordSalt = @salt,
+    PasswordIterations = @iterations
+WHERE Id = @id;";
+
+            using (var cmd = new SqlCommand(sql, con, tr))
+            {
+                cmd.Parameters.AddWithValue("@id", userId);
+                cmd.Parameters.AddWithValue("@hash", hashB64);
+                cmd.Parameters.Add("@salt", SqlDbType.VarBinary, 16).Value = salt;
+                cmd.Parameters.AddWithValue("@iterations", DefaultIterations);
+
+                cmd.ExecuteNonQuery();
+            }
+        }
+
+        private void SelectEmployeeInCombo(int userId)
+        {
+            _internalLoading = true;
+
+            for (int i = 0; i < cbEmployee.Items.Count; i++)
+            {
+                if (cbEmployee.Items[i] is EmployeeItem item && item.Id == userId)
+                {
+                    cbEmployee.SelectedIndex = i;
+                    break;
+                }
+            }
+
+            _internalLoading = false;
+            LoadEmployee(userId);
+        }
+
+        private void btnClose_Click(object sender, EventArgs e)
+        {
+            Close();
+        }
+
+        private sealed class EmployeeItem
+        {
+            public int Id { get; set; }
+            public string FullName { get; set; }
+            public string Login { get; set; }
+            public string StatusText { get; set; }
+
+            public override string ToString()
+            {
+                return FullName;
+            }
+        }
+
+
+    }
+}
+
+LoginForm.cs
+
+using System;
+using System.Data.SqlClient;
+using System.Security.Cryptography;
+using System.Windows.Forms;
+
+namespace AutoDetailingApp
+{
+    public partial class LoginForm : Form
+    {
+        private const string ConnStr =
+            @"Server=localhost;Database=AutoDetailing;Trusted_Connection=True;";
+
+        public LoginForm()
+        {
+            InitializeComponent();
+        }
+
+        private void btnLogin_Click(object sender, EventArgs e)
+        {
+            string login = txtLogin.Text.Trim();
+            string password = txtPassword.Text; // не Trim()
+
+            if (string.IsNullOrWhiteSpace(login) || string.IsNullOrEmpty(password))
+            {
+                MessageBox.Show("Введите логин и пароль.", "Вход",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            const string sql = @"
+SELECT TOP 1
+    u.Id,
+    u.FullName,
+    u.RoleId,
+    u.PasswordHash,
+    u.PasswordSalt,
+    u.PasswordIterations
+FROM dbo.[User] u
+WHERE u.Login = @login AND u.IsActive = 1;";
+
+            try
+            {
+                using (var con = new SqlConnection(ConnStr))
+                using (var cmd = new SqlCommand(sql, con))
+                {
+                    cmd.Parameters.AddWithValue("@login", login);
+                    con.Open();
+
+                    using (var reader = cmd.ExecuteReader())
+                    {
+                        if (!reader.Read())
+                        {
+                            MessageBox.Show("Неверный логин или пароль.", "Вход",
+                                MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            return;
+                        }
+
+                        int userId = Convert.ToInt32(reader["Id"]);
+                        int roleId = Convert.ToInt32(reader["RoleId"]);
+                        string fio = reader["FullName"].ToString();
+
+                        string hashB64 = reader["PasswordHash"]?.ToString();
+                        byte[] salt = reader["PasswordSalt"] == DBNull.Value ? null : (byte[])reader["PasswordSalt"];
+                        int iterations = reader["PasswordIterations"] == DBNull.Value ? 0 : Convert.ToInt32(reader["PasswordIterations"]);
+
+                        if (string.IsNullOrWhiteSpace(hashB64) || salt == null || salt.Length == 0 || iterations <= 0)
+                        {
+                            MessageBox.Show("Учетная запись не настроена. Обратитесь к администратору.",
+                                "Вход", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            return;
+                        }
+
+                        if (!VerifyPasswordPBKDF2(password, hashB64, salt, iterations))
+                        {
+                            MessageBox.Show("Неверный логин или пароль.", "Вход",
+                                MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            return;
+                        }
+
+                        var main = new MainForm(userId, roleId, fio);
+                        main.Show();
+                        this.Hide();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка подключения к базе данных:\n" + ex.Message,
+                    "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private static bool VerifyPasswordPBKDF2(string password, string storedHashB64, byte[] salt, int iterations)
+        {
+            if (salt == null || salt.Length < 8) return false;
+            if (iterations < 10_000) return false;
+
+            byte[] expected = Convert.FromBase64String(storedHashB64);
+
+            byte[] actual;
+            try
+            {
+                // ВАЖНО: SHA256, чтобы совпасть с тем, как ты создавала хэш
+                using (var pbkdf2 = new Rfc2898DeriveBytes(password, salt, iterations, HashAlgorithmName.SHA256))
+                {
+                    actual = pbkdf2.GetBytes(expected.Length);
+                }
+            }
+            catch (MissingMethodException)
+            {
+                // Если вдруг платформа без этого конструктора — запасной вариант (SHA1)
+                using (var pbkdf2 = new Rfc2898DeriveBytes(password, salt, iterations))
+                {
+                    actual = pbkdf2.GetBytes(expected.Length);
+                }
+            }
+
+            return FixedTimeEquals(expected, actual);
+        }
+
+        private static bool FixedTimeEquals(byte[] a, byte[] b)
+        {
+            if (a == null || b == null || a.Length != b.Length) return false;
+
+            int diff = 0;
+            for (int i = 0; i < a.Length; i++)
+                diff |= a[i] ^ b[i];
+
+            return diff == 0;
+        }
+    }
+}
+
+MainForm.cs
+
+using System;
+using System.Data;
+using System.Data.SqlClient;
+using System.Windows.Forms;
+using System.Globalization;
+
+namespace AutoDetailingApp
+{
+    public partial class MainForm : Form
+    {
+        private const string ConnStr =
+            @"Server=localhost;Database=AutoDetailing;Trusted_Connection=True;";
+
+        private int _statusRejectedId = -1;
+
+        private readonly int _userId;
+        private readonly int _role;
+        private readonly string _fio;
+
+        private enum ScreenMode
+        {
+            Tasks,
+            Supplies,   // теперь это Склад
+            Analysis,
+            Requests
+        }
+
+        private ScreenMode _mode = ScreenMode.Tasks;
+
+        // 1 — Администратор
+        // 2 — Мастер
+        // 3 — Менеджер/приёмщик
+        // 4 — Склад
+        private bool IsSupplyManager => _role == 4 || _role == 1;
+
+        public MainForm(int userId, int role, string fio)
+        {
+            InitializeComponent();
+
+            _userId = userId;
+            _role = role;
+            _fio = fio;
+
+            Text = $"АРМ Детейлинг — {_fio}";
+
+            SetupGridDefaults();
+            ApplyRoleUi();
+
+            _mode = ScreenMode.Tasks;
+            LoadCurrentScreen();
+        }
+
+        public MainForm()
+        {
+            InitializeComponent();
+            SetupGridDefaults();
+        }
+
+        private void SetupGridDefaults()
+        {
+            if (dgvMain == null) return;
+
+            dgvMain.ReadOnly = true;
+            dgvMain.AllowUserToAddRows = false;
+            dgvMain.AllowUserToDeleteRows = false;
+            dgvMain.MultiSelect = false;
+            dgvMain.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            dgvMain.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+        }
+
+        private void ApplyRoleUi()
+        {
+            if (btnSupplies != null)
+            {
+                btnSupplies.Visible = (_role == 1 || _role == 4);
+                btnSupplies.Text = "Склад";
+            }
+
+            // Кнопки старых поставок пока скрываем
+            if (btnReqToWork != null) btnReqToWork.Visible = false;
+            if (btnReqDone != null) btnReqDone.Visible = false;
+        }
+
+        private void btnTasks_Click(object sender, EventArgs e)
+        {
+            _mode = ScreenMode.Tasks;
+            LoadCurrentScreen();
+        }
+
+        private void btnSupplies_Click(object sender, EventArgs e)
+        {
+            _mode = ScreenMode.Supplies;
+            LoadCurrentScreen();
+        }
+
+        private void btnRequests_Click(object sender, EventArgs e)
+        {
+            _mode = ScreenMode.Requests;
+            LoadCurrentScreen();
+        }
+
+        private void btnAnalysis_Click(object sender, EventArgs e)
+        {
+            _mode = ScreenMode.Analysis;
+            LoadCurrentScreen();
+        }
+
+        private void btnExit_Click(object sender, EventArgs e)
+        {
+            Close();
+        }
+
+        private void btnDetails_Click(object sender, EventArgs e)
+        {
+            if (_mode != ScreenMode.Tasks)
+            {
+                MessageBox.Show("Подробности доступны только для задач.");
+                return;
+            }
+
+            int? workOrderId = GetSelectedIntCell("Номер заявки");
+            if (workOrderId == null)
+            {
+                MessageBox.Show("Выберите задачу в таблице.");
+                return;
+            }
+
+            using (var f = new TaskDetailsForm(workOrderId.Value, _role, _userId, _fio))
+            {
+                f.ShowDialog(this);
+            }
+
+            LoadTasks();
+        }
+        private void btnReportPeriod_Click(object sender, EventArgs e)
+        {
+            using (var f = new ReportPeriodForm())
+            {
+                f.ShowDialog(this);
+            }
+        }
+
+        private void btnReqAdd_Click(object sender, EventArgs e)
+        {
+            using (var f = new RequestCreateForm(_userId))
+            {
+                if (f.ShowDialog(this) == DialogResult.OK)
+                {
+                    LoadRequests();
+                }
+            }
+        }
+
+        private void LoadCurrentScreen()
+        {
+            try
+            {
+                bool onTasks = (_mode == ScreenMode.Tasks);
+                bool onSupplies = (_mode == ScreenMode.Supplies);
+                bool onRequests = (_mode == ScreenMode.Requests);
+                bool onAnalysis = (_mode == ScreenMode.Analysis);
+
+                if (btnDetails != null)
+                    btnDetails.Enabled = onTasks;
+
+                if (btnReportPeriod != null)
+                    btnReportPeriod.Visible = onAnalysis;
+
+                if (btnReqStart != null) btnReqStart.Visible = onRequests;   // В работу
+                if (btnReqWait != null) btnReqWait.Visible = onRequests;     // Ожидание
+                if (btnReqReject != null) btnReqReject.Visible = onRequests; // Отклонить
+                if (btnReqAdd != null) btnReqAdd.Visible = onRequests;       // Добавить
+               
+                if (btnWriteOff != null)
+                    btnWriteOff.Visible = onSupplies;
+                if (btnAddStock != null)
+                    btnAddStock.Visible = onSupplies;
+                if (btnAddMaterial != null)
+                    btnAddMaterial.Visible = onSupplies;
+                if (btnEmployees != null)
+                    btnEmployees.Visible = (_role == 1);
+                // Старые кнопки поставок сейчас не используем
+                if (btnReqToWork != null) btnReqToWork.Visible = false;
+                if (btnReqDone != null) btnReqDone.Visible = false;
+
+                switch (_mode)
+                {
+                    case ScreenMode.Tasks:
+                        LoadTasks();
+                        break;
+
+                    case ScreenMode.Supplies:
+                        if (!IsSupplyManager)
+                        {
+                            MessageBox.Show("У вас нет доступа к разделу склада.");
+                            _mode = ScreenMode.Tasks;
+                            LoadTasks();
+                            return;
+                        }
+                        LoadWarehouse();
+                        break;
+
+                    case ScreenMode.Requests:
+                        LoadRequests();
+                        break;
+
+                    case ScreenMode.Analysis:
+                        LoadAnalysis();
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка загрузки данных:\n" + ex.Message, "Ошибка",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void LoadTasks()
+        {
+            const string sql = @"
+SELECT
+    wo.Id AS [Номер заявки],
+    wo.CreatedAt AS [Дата создания],
+    wo.PlannedFinish AS [Плановая дата],
+    wo.ActualFinish AS [Дата выполнения],
+    u.FullName AS [Работник],
+    ISNULL(t.Total, 0) AS [Сумма],
+    s.Name AS [Статус]
+FROM dbo.WorkOrder wo
+LEFT JOIN dbo.[User] u ON u.Id = wo.ResponsibleUserId
+LEFT JOIN dbo.Status s ON s.Id = wo.StatusId
+LEFT JOIN dbo.vWorkOrderTotals t ON t.WorkOrderId = wo.Id
+ORDER BY wo.Id DESC;";
+
+            dgvMain.DataSource = ExecuteToDataTable(sql);
+        }
+
+        private void LoadWarehouse()
+        {
+            const string sql = @"
+SELECT
+    mc.Id AS MaterialID,
+    mc.Name AS [Материал],
+    mc.Unit AS [Ед. изм.],
+    mc.RetailPrice AS [Цена],
+    mc.MinStockQty AS [Мин. остаток],
+    ISNULL(SUM(CASE WHEN sm.MovementType = 1 THEN sm.Qty ELSE -sm.Qty END), 0) AS [Остаток],
+    CASE
+        WHEN ISNULL(SUM(CASE WHEN sm.MovementType = 1 THEN sm.Qty ELSE -sm.Qty END), 0) < mc.MinStockQty
+        THEN N'Ниже минимума'
+        ELSE N'Ок'
+    END AS [Статус]
+FROM dbo.MaterialCatalog mc
+LEFT JOIN dbo.StockMovement sm ON sm.MaterialId = mc.Id
+GROUP BY mc.Id, mc.Name, mc.Unit, mc.RetailPrice, mc.MinStockQty
+ORDER BY
+    CASE
+        WHEN ISNULL(SUM(CASE WHEN sm.MovementType = 1 THEN sm.Qty ELSE -sm.Qty END), 0) < mc.MinStockQty THEN 0
+        ELSE 1
+    END,
+    mc.Name;";
+
+            dgvMain.DataSource = ExecuteToDataTable(sql);
+
+            if (dgvMain.Columns.Contains("MaterialID"))
+                dgvMain.Columns["MaterialID"].Visible = false;
+        }
+
+        private void LoadRequests()
+        {
+            const string sql = @"
+SELECT
+    req.Id AS RequestID,
+    req.Id AS [№ заявки],
+    req.CreatedAt AS [Дата],
+    c.FullName AS [Клиент],
+    c.Phone AS [Телефон],
+    v.Brand AS [Марка],
+    v.Model AS [Модель],
+    v.[Year] AS [Год],
+    v.RegPlate AS [Госномер],
+    req.Description AS [Описание],
+    s.Name AS [Статус],
+    req.Priority AS [Приоритет]
+FROM dbo.Request req
+JOIN dbo.Client c ON c.Id = req.ClientId
+JOIN dbo.Vehicle v ON v.Id = req.VehicleId
+JOIN dbo.Status s ON s.Id = req.StatusId
+ORDER BY req.Id DESC;";
+
+            dgvMain.DataSource = ExecuteToDataTable(sql);
+
+            if (dgvMain.Columns.Contains("RequestID"))
+                dgvMain.Columns["RequestID"].Visible = false;
+        }
+
+        private void LoadAnalysis()
+        {
+            const string sql = @"
+SELECT
+    u.FullName AS [Сотрудник],
+    COUNT(wo.Id) AS [Всего задач],
+    SUM(CASE WHEN wo.ActualFinish IS NOT NULL THEN 1 ELSE 0 END) AS [Завершено],
+    SUM(CASE WHEN wo.ActualFinish IS NULL AND wo.StatusId = 2 THEN 1 ELSE 0 END) AS [В работе],
+    SUM(CASE WHEN wo.ActualFinish IS NULL AND wo.StatusId = 3 THEN 1 ELSE 0 END) AS [Ожидание],
+    CAST(
+        CASE 
+            WHEN COUNT(wo.Id) = 0 THEN 0
+            ELSE 100.0 * SUM(CASE WHEN wo.ActualFinish IS NOT NULL THEN 1 ELSE 0 END) / COUNT(wo.Id)
+        END
+        AS decimal(5,2)
+    ) AS [Процент завершения]
+FROM dbo.[User] u
+LEFT JOIN dbo.WorkOrder wo ON wo.ResponsibleUserId = u.Id
+WHERE wo.Id IS NOT NULL
+GROUP BY u.FullName
+ORDER BY [В работе] DESC, [Ожидание] DESC, [Сотрудник];";
+
+            dgvMain.DataSource = ExecuteToDataTable(sql);
+        }
+
+        private void btnReqStart_Click(object sender, EventArgs e)
+        {
+            if (_mode != ScreenMode.Requests)
+            {
+                MessageBox.Show("Операция доступна только в разделе заявок.");
+                return;
+            }
+
+            int? requestId = GetSelectedClientRequestId();
+            if (requestId == null)
+            {
+                MessageBox.Show("Выберите заявку в таблице.");
+                return;
+            }
+
+            try
+            {
+                StartRequestAndCreateTask(requestId.Value);
+                LoadRequests();
+                MessageBox.Show("Заявка принята в работу. Осмотр, смета и заказ-наряд созданы.");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка:\n" + ex.Message, "Ошибка",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void btnReqWait_Click(object sender, EventArgs e)
+        {
+            if (_mode != ScreenMode.Requests)
+            {
+                MessageBox.Show("Операция доступна только в разделе заявок.");
+                return;
+            }
+
+            int? requestId = GetSelectedClientRequestId();
+            if (requestId == null)
+            {
+                MessageBox.Show("Выберите заявку в таблице.");
+                return;
+            }
+
+            try
+            {
+                AddClientRequestStatus(requestId.Value, 3, "Переведена в ожидание");
+                UpdateRequestStatus(requestId.Value, 3);
+                LoadRequests();
+                MessageBox.Show("Статус заявки изменён: Ожидание.");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка:\n" + ex.Message, "Ошибка",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void btnReqReject_Click(object sender, EventArgs e)
+        {
+            if (_mode != ScreenMode.Requests)
+            {
+                MessageBox.Show("Операция доступна только в разделе заявок.");
+                return;
+            }
+
+            int? requestId = GetSelectedClientRequestId();
+            if (requestId == null)
+            {
+                MessageBox.Show("Выберите заявку в таблице.");
+                return;
+            }
+
+            try
+            {
+                EnsureRejectedStatusId();
+                AddClientRequestStatus(requestId.Value, _statusRejectedId, "Отклонена");
+                UpdateRequestStatus(requestId.Value, _statusRejectedId);
+                LoadRequests();
+                MessageBox.Show("Статус заявки изменён: Отклонена.");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка:\n" + ex.Message, "Ошибка",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void EnsureRejectedStatusId()
+        {
+            if (_statusRejectedId > 0) return;
+
+            const string sql = @"SELECT TOP 1 Id FROM dbo.Status WHERE Name = N'Отклонена';";
+
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            {
+                con.Open();
+                object v = cmd.ExecuteScalar();
+                if (v == null || v == DBNull.Value)
+                    throw new Exception("Статус 'Отклонена' не найден в таблице Status.");
+
+                _statusRejectedId = Convert.ToInt32(v);
+            }
+        }
+
+        private void AddClientRequestStatus(int requestId, int statusId, string comment)
+        {
+            const string sql = @"
+INSERT INTO dbo.RequestStatusHistory (RequestId, StatusId, ChangedAt, Comment, ChangedByUserId)
+VALUES (@requestId, @statusId, SYSUTCDATETIME(), @comment, @userId);";
+
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            {
+                cmd.Parameters.AddWithValue("@requestId", requestId);
+                cmd.Parameters.AddWithValue("@statusId", statusId);
+                cmd.Parameters.AddWithValue("@comment", comment);
+                cmd.Parameters.AddWithValue("@userId", _userId);
+
+                con.Open();
+                cmd.ExecuteNonQuery();
+            }
+        }
+
+        private void UpdateRequestStatus(int requestId, int statusId)
+        {
+            const string sql = @"
+UPDATE dbo.Request
+SET StatusId = @statusId
+WHERE Id = @requestId;";
+
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            {
+                cmd.Parameters.AddWithValue("@requestId", requestId);
+                cmd.Parameters.AddWithValue("@statusId", statusId);
+
+                con.Open();
+                cmd.ExecuteNonQuery();
+            }
+        }
+
+        private void StartRequestAndCreateTask(int requestId)
+        {
+            const string sql = @"
+BEGIN TRAN;
+
+-- 1. Ставим заявке статус 'В работе'
+UPDATE dbo.Request
+SET StatusId = 2
+WHERE Id = @reqId;
+
+INSERT INTO dbo.RequestStatusHistory (RequestId, StatusId, ChangedAt, Comment, ChangedByUserId)
+VALUES (@reqId, 2, SYSUTCDATETIME(), N'Принята в работу', @userId);
+
+-- 2. Если заказ уже есть, повторно не создаём
+IF EXISTS (SELECT 1 FROM dbo.WorkOrder WHERE RequestId = @reqId)
+BEGIN
+    COMMIT;
+    RETURN;
+END
+
+-- 3. Создаём осмотр
+INSERT INTO dbo.Inspection (RequestId, InspectorUserId, Notes, CreatedAt, StatusId)
+VALUES (@reqId, @userId, N'Осмотр создан автоматически', SYSUTCDATETIME(), 2);
+
+DECLARE @inspectionId INT = SCOPE_IDENTITY();
+
+INSERT INTO dbo.InspectionStatusHistory (InspectionId, StatusId, ChangedAt, Comment, ChangedByUserId)
+VALUES (@inspectionId, 2, SYSUTCDATETIME(), N'Осмотр начат', @userId);
+
+-- 4. Создаём смету
+INSERT INTO dbo.Estimate (InspectionId, CreatedAt, Discount)
+VALUES (@inspectionId, SYSUTCDATETIME(), 0);
+
+DECLARE @estimateId INT = SCOPE_IDENTITY();
+
+-- 5. Создаём заказ-наряд
+INSERT INTO dbo.WorkOrder (RequestId, EstimateId, ResponsibleUserId, CreatedAt, PlannedStart, PlannedFinish, ActualFinish, StatusId, Discount)
+VALUES (@reqId, @estimateId, @userId, SYSUTCDATETIME(), SYSUTCDATETIME(), NULL, NULL, 2, 0);
+
+DECLARE @workOrderId INT = SCOPE_IDENTITY();
+
+INSERT INTO dbo.WorkOrderStatusHistory (WorkOrderId, StatusId, ChangedAt, Comment, ChangedByUserId)
+VALUES (@workOrderId, 2, SYSUTCDATETIME(), N'Заказ-наряд создан из заявки', @userId);
+
+COMMIT;";
+
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            {
+                cmd.Parameters.AddWithValue("@reqId", requestId);
+                cmd.Parameters.AddWithValue("@userId", _userId);
+
+                con.Open();
+                cmd.ExecuteNonQuery();
+            }
+        }
+
+        private int? GetSelectedClientRequestId()
+        {
+            if (dgvMain.CurrentRow == null) return null;
+            if (!dgvMain.Columns.Contains("RequestID")) return null;
+
+            object v = dgvMain.CurrentRow.Cells["RequestID"].Value;
+            if (v == null || v == DBNull.Value) return null;
+
+            if (int.TryParse(v.ToString(), out int id))
+                return id;
+
+            return null;
+        }
+
+        private DataTable ExecuteToDataTable(string sql)
+        {
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            using (var da = new SqlDataAdapter(cmd))
+            {
+                var dt = new DataTable();
+                da.Fill(dt);
+                return dt;
+            }
+        }
+
+        private int? GetSelectedIntCell(string columnName)
+        {
+            if (dgvMain.CurrentRow == null) return null;
+            if (!dgvMain.Columns.Contains(columnName)) return null;
+
+            object v = dgvMain.CurrentRow.Cells[columnName].Value;
+            if (v == null || v == DBNull.Value) return null;
+
+            if (int.TryParse(v.ToString(), out int id))
+                return id;
+
+            return null;
+        }
+        private void WriteOffMaterial(int materialId, decimal qty)
+        {
+            const string sql = @"
+INSERT INTO dbo.StockMovement (MaterialId, MovementType, Qty, UnitPrice, Reason)
+VALUES (@materialId, 2, @qty, 0, N'Списание со склада');";
+
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            {
+                cmd.Parameters.AddWithValue("@materialId", materialId);
+                cmd.Parameters.AddWithValue("@qty", qty);
+
+                con.Open();
+                cmd.ExecuteNonQuery();
+            }
+        }
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            base.OnFormClosed(e);
+            Application.Exit();
+        }
+
+        // Заглушки для старых кнопок поставок
+        private void btnReqToWork_Click(object sender, EventArgs e)
+        {
+            MessageBox.Show(
+                "Заглушка.\n\nРаздел поставок заменён на склад материалов.",
+                "Склад",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+
+        private void btnReqDone_Click(object sender, EventArgs e)
+        {
+            MessageBox.Show(
+                "Заглушка.\n\nРаздел поставок заменён на склад материалов.",
+                "Склад",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+
+        private void btnWriteOff_Click(object sender, EventArgs e)
+{
+    if (_mode != ScreenMode.Supplies)
+    {
+        MessageBox.Show("Операция доступна только в разделе склада.");
+        return;
+    }
+
+    int? materialId = GetSelectedMaterialId();
+    if (materialId == null)
+    {
+        MessageBox.Show("Выберите материал в таблице.");
+        return;
+    }
+
+    string materialName = dgvMain.CurrentRow.Cells["Материал"].Value?.ToString() ?? "";
+
+    string input = Prompt.ShowDialog(
+        $"Введите количество для списания материала:\n{materialName}",
+        "Списание со склада");
+
+    if (string.IsNullOrWhiteSpace(input))
+        return;
+
+    if (!decimal.TryParse(input.Replace(',', '.'),
+            NumberStyles.Any,
+            CultureInfo.InvariantCulture,
+            out decimal qty) || qty <= 0)
+    {
+        MessageBox.Show("Введите корректное количество.");
+        return;
+    }
+
+    try
+    {
+        WriteOffMaterial(materialId.Value, qty);
+        LoadWarehouse();
+        MessageBox.Show("Списание выполнено.");
+    }
+    catch (Exception ex)
+    {
+        MessageBox.Show("Ошибка списания:\n" + ex.Message,
+            "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
+    }
+}
+    private int? GetSelectedMaterialId()
+        {
+            if (dgvMain.CurrentRow == null) return null;
+            if (!dgvMain.Columns.Contains("MaterialID")) return null;
+
+            object v = dgvMain.CurrentRow.Cells["MaterialID"].Value;
+            if (v == null || v == DBNull.Value) return null;
+
+            if (int.TryParse(v.ToString(), out int id))
+                return id;
+
+            return null;
+        }
+
+        private void btnAddStock_Click(object sender, EventArgs e)
+        {
+            if (_mode != ScreenMode.Supplies)
+            {
+                MessageBox.Show("Операция доступна только в разделе склада.");
+                return;
+            }
+
+            int? materialId = GetSelectedMaterialId();
+            if (materialId == null)
+            {
+                MessageBox.Show("Выберите материал.");
+                return;
+            }
+
+            string materialName = dgvMain.CurrentRow.Cells["Материал"].Value?.ToString() ?? "";
+
+            string input = Prompt.ShowDialog(
+                $"Введите количество для поступления:\n{materialName}",
+                "Поступление на склад");
+
+            if (string.IsNullOrWhiteSpace(input))
+                return;
+
+            if (!decimal.TryParse(input.Replace(',', '.'),
+                NumberStyles.Any,
+                CultureInfo.InvariantCulture,
+                out decimal qty) || qty <= 0)
+            {
+                MessageBox.Show("Введите корректное количество.");
+                return;
+            }
+
+            try
+            {
+                AddStock(materialId.Value, qty);
+                LoadWarehouse();
+                MessageBox.Show("Поступление добавлено.");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка:\n" + ex.Message);
+            }
+        }
+        private void AddStock(int materialId, decimal qty)
+        {
+            const string sql = @"
+INSERT INTO dbo.StockMovement (MaterialId, MovementType, Qty, UnitPrice, Reason)
+VALUES (@materialId, 1, @qty, 0, N'Поступление на склад');";
+
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            {
+                cmd.Parameters.AddWithValue("@materialId", materialId);
+                cmd.Parameters.AddWithValue("@qty", qty);
+
+                con.Open();
+                cmd.ExecuteNonQuery();
+            }
+        }
+
+        private void btnAddMaterial_Click(object sender, EventArgs e)
+        {
+            using (var f = new MaterialCreateForm())
+            {
+                if (f.ShowDialog(this) == DialogResult.OK)
+                {
+                    LoadWarehouse();
+                }
+            }
+        }
+
+        private void btnEmployees_Click(object sender, EventArgs e)
+        {
+            if (_role != 1)
+            {
+                MessageBox.Show("Доступно только администратору.");
+                return;
+            }
+
+            using (var f = new EmployeesForm())
+            {
+                f.ShowDialog(this);
+            }
+        }
+    }
+
+    }
+
+MaterialCreateForm.cs
+
+using System;
+using System.Data.SqlClient;
+using System.Globalization;
+using System.Windows.Forms;
+
+namespace AutoDetailingApp
+{
+    public partial class MaterialCreateForm : Form
+    {
+        private const string ConnStr =
+            @"Server=localhost;Database=AutoDetailing;Trusted_Connection=True;";
+
+        public int? CreatedMaterialId { get; private set; }
+
+        public MaterialCreateForm()
+        {
+            InitializeComponent();
+
+            StartPosition = FormStartPosition.CenterParent;
+            Text = "Добавить материал";
+
+            InitUnits();
+        }
+
+        private void InitUnits()
+        {
+            cbUnit.Items.Clear();
+            cbUnit.Items.Add("шт");
+            cbUnit.Items.Add("л");
+            cbUnit.Items.Add("мл");
+            cbUnit.Items.Add("м²");
+            cbUnit.Items.Add("кг");
+            cbUnit.SelectedIndex = 0;
+        }
+
+        private void btnSave_Click(object sender, EventArgs e)
+        {
+            try
+            {
+                string name = txtName.Text.Trim();
+                string unit = cbUnit.Text.Trim();
+                string priceText = txtPrice.Text.Trim();
+                string minStockText = txtMinStockQty.Text.Trim();
+                string startQtyText = txtStartQty.Text.Trim();
+
+                if (string.IsNullOrWhiteSpace(name))
+                    throw new Exception("Введите название материала.");
+
+                if (string.IsNullOrWhiteSpace(unit))
+                    throw new Exception("Выберите единицу измерения.");
+
+                if (!TryParseDecimal(priceText, out decimal price) || price < 0)
+                    throw new Exception("Цена указана некорректно.");
+
+                if (!TryParseDecimal(minStockText, out decimal minStockQty) || minStockQty < 0)
+                    throw new Exception("Минимальный остаток указан некорректно.");
+
+                if (string.IsNullOrWhiteSpace(startQtyText))
+                    startQtyText = "0";
+
+                if (!TryParseDecimal(startQtyText, out decimal startQty) || startQty < 0)
+                    throw new Exception("Начальное количество указано некорректно.");
+
+                using (var con = new SqlConnection(ConnStr))
+                {
+                    con.Open();
+
+                    using (var tx = con.BeginTransaction())
+                    {
+                        try
+                        {
+                            if (MaterialExists(con, tx, name))
+                                throw new Exception("Материал с таким названием уже существует.");
+
+                            int materialId;
+
+                            const string sqlInsertMaterial = @"
+INSERT INTO dbo.MaterialCatalog (Name, Unit, RetailPrice, MinStockQty)
+VALUES (@name, @unit, @price, @minStockQty);
+SELECT SCOPE_IDENTITY();";
+
+                            using (var cmd = new SqlCommand(sqlInsertMaterial, con, tx))
+                            {
+                                cmd.Parameters.AddWithValue("@name", name);
+                                cmd.Parameters.AddWithValue("@unit", unit);
+                                cmd.Parameters.AddWithValue("@price", price);
+                                cmd.Parameters.AddWithValue("@minStockQty", minStockQty);
+
+                                materialId = Convert.ToInt32(cmd.ExecuteScalar());
+                            }
+
+                            if (startQty > 0)
+                            {
+                                const string sqlInsertStock = @"
+INSERT INTO dbo.StockMovement (MaterialId, MovementType, Qty, UnitPrice, Reason)
+VALUES (@materialId, 1, @qty, @unitPrice, N'Начальное поступление при создании материала');";
+
+                                using (var cmd = new SqlCommand(sqlInsertStock, con, tx))
+                                {
+                                    cmd.Parameters.AddWithValue("@materialId", materialId);
+                                    cmd.Parameters.AddWithValue("@qty", startQty);
+                                    cmd.Parameters.AddWithValue("@unitPrice", price);
+
+                                    cmd.ExecuteNonQuery();
+                                }
+                            }
+
+                            tx.Commit();
+
+                            CreatedMaterialId = materialId;
+                        }
+                        catch
+                        {
+                            tx.Rollback();
+                            throw;
+                        }
+                    }
+                }
+
+                MessageBox.Show("Материал добавлен.", "Готово",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+
+                DialogResult = DialogResult.OK;
+                Close();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка добавления материала:\n" + ex.Message,
+                    "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private bool MaterialExists(SqlConnection con, SqlTransaction tx, string name)
+        {
+            const string sql = @"
+SELECT TOP 1 Id
+FROM dbo.MaterialCatalog
+WHERE Name = @name;";
+
+            using (var cmd = new SqlCommand(sql, con, tx))
+            {
+                cmd.Parameters.AddWithValue("@name", name);
+                object v = cmd.ExecuteScalar();
+                return v != null && v != DBNull.Value;
+            }
+        }
+
+        private bool TryParseDecimal(string text, out decimal value)
+        {
+            text = (text ?? "").Trim().Replace(',', '.');
+
+            return decimal.TryParse(
+                text,
+                NumberStyles.Any,
+                CultureInfo.InvariantCulture,
+                out value);
+        }
+
+        private void btnCancel_Click(object sender, EventArgs e)
+        {
+            DialogResult = DialogResult.Cancel;
+            Close();
+        }
+    }
+}
+
+PartPickForm.cs
+
+using System;
+using System.Data;
+using System.Data.SqlClient;
+using System.Windows.Forms;
+
+namespace AutoServiceApp
+{
+    public partial class PartPickForm : Form
+    {
+        public int? SelectedPartId { get; private set; }
+        public string SelectedPartName { get; private set; }
+
+        private const string ConnStr =
+            @"Server=localhost;Database=AutoService;Trusted_Connection=True;";
+
+        private readonly int _orderId;
+
+        public PartPickForm(int orderId)
+        {
+            InitializeComponent();
+
+            _orderId = orderId;
+
+            this.StartPosition = FormStartPosition.CenterParent;
+            this.Text = $"Детали для задачи №{_orderId}";
+
+            SetupGrid(dgvParts);
+            SetupGrid(dgvRequests);
+
+            LoadCatalog();
+            LoadRequested();
+        }
+
+        private void SetupGrid(DataGridView dgv)
+        {
+            if (dgv == null) return;
+
+            dgv.ReadOnly = true;
+            dgv.AllowUserToAddRows = false;
+            dgv.AllowUserToDeleteRows = false;
+            dgv.MultiSelect = false;
+            dgv.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            dgv.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+        }
+
+        private void LoadCatalog()
+        {
+            const string sql = @"
+SELECT
+    ID,
+    Name AS [Деталь],
+    Part_number AS [Артикул],
+    Price AS [Цена],
+    Manufacturer AS [Производитель]
+FROM Part_Catalog
+ORDER BY Name;";
+
+            dgvParts.DataSource = ExecuteToDataTable(sql);
+        }
+
+        private void LoadRequested()
+        {
+            const string sql = @"
+SELECT
+    sr.ID AS [№],
+    sr.Date_created AS [Дата],
+    pc.Name AS [Деталь],
+    pc.Part_number AS [Артикул],
+    sr.Comment AS [Комментарий]
+FROM Supply_Request sr
+JOIN Part_Catalog pc ON pc.ID = sr.PartID
+WHERE sr.Order_NaryadID = @orderId
+ORDER BY sr.ID DESC;";
+
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            using (var da = new SqlDataAdapter(cmd))
+            {
+                cmd.Parameters.AddWithValue("@orderId", _orderId);
+                var dt = new DataTable();
+                da.Fill(dt);
+                dgvRequests.DataSource = dt;
+
+
+                if (dgvRequests.Columns.Contains("№"))
+                    dgvRequests.Columns["№"].Visible = false;
+
+
+            }
+        }
+
+        private DataTable ExecuteToDataTable(string sql)
+        {
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            using (var da = new SqlDataAdapter(cmd))
+            {
+                var dt = new DataTable();
+                da.Fill(dt);
+                return dt;
+            }
+        }
+
+        // "Выбрать" = добавить выбранную деталь в заявки по этому наряду
+        private void btnOk_Click(object sender, EventArgs e)
+        {
+            if (dgvParts.CurrentRow == null)
+            {
+                MessageBox.Show("Выберите деталь в верхней таблице (каталог).");
+                return;
+            }
+
+            int partId = Convert.ToInt32(dgvParts.CurrentRow.Cells["ID"].Value);
+            string partName = dgvParts.CurrentRow.Cells["Деталь"].Value.ToString();
+
+            // 1) Если уже есть заявка на эту деталь по этой задаче — не добавляем
+            const string sqlCheck = @"
+SELECT COUNT(1)
+FROM Supply_Request
+WHERE Order_NaryadID = @orderId AND PartID = @partId;";
+
+            // 2) Добавление заявки + статус "Ожидание" + статус задачи "Ожидание"
+            const string sqlInsert = @"
+BEGIN TRAN;
+
+INSERT INTO Supply_Request (Date_created, Comment, PartID, Order_NaryadID)
+VALUES (CAST(GETDATE() AS date), @comment, @partId, @orderId);
+
+DECLARE @newRequestId int = SCOPE_IDENTITY();
+
+INSERT INTO Supply_Request_Status_History (Date_changed, Comment, StatusID, RequestID)
+VALUES (CAST(GETDATE() AS date), 'Запись создана', 3, @newRequestId);  -- 3 = Ожидание
+
+INSERT INTO Order_Naryad_Status_History (Date_changed, Comment, StatusID, Order_NaryadID)
+VALUES (CAST(GETDATE() AS date), 'Нужны детали', 3, @orderId);         -- 3 = Ожидание
+
+COMMIT;";
+
+            try
+            {
+                using (var con = new SqlConnection(ConnStr))
+                using (var cmdCheck = new SqlCommand(sqlCheck, con))
+                {
+                    cmdCheck.Parameters.AddWithValue("@orderId", _orderId);
+                    cmdCheck.Parameters.AddWithValue("@partId", partId);
+
+                    con.Open();
+                    int exists = Convert.ToInt32(cmdCheck.ExecuteScalar());
+                    if (exists > 0)
+                    {
+                        MessageBox.Show("Эта деталь уже запрошена по данной задаче.");
+                        return;
+                    }
+                }
+
+                using (var con = new SqlConnection(ConnStr))
+                using (var cmd = new SqlCommand(sqlInsert, con))
+                {
+                    cmd.Parameters.AddWithValue("@orderId", _orderId);
+                    cmd.Parameters.AddWithValue("@partId", partId);
+
+                    
+                    cmd.Parameters.AddWithValue("@comment", partName);
+
+                    con.Open();
+                    cmd.ExecuteNonQuery();
+                }
+
+                // Обновляем нижнюю таблицу "Запрошены"
+                LoadRequested();
+
+                MessageBox.Show("Деталь добавлена в заявки. Список обновлён.");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка при добавлении детали:\n" + ex.Message);
+            }
+            SelectedPartId = partId;
+            SelectedPartName = partName;
+
+            DialogResult = DialogResult.OK;
+            Close();
+
+        }
+
+        private void btnCancel_Click(object sender, EventArgs e)
+        {
+            Close();
+        }
+
+        private void btnDeleteRequest_Click(object sender, EventArgs e)
+        {
+            if (dgvRequests.CurrentRow == null)
+            {
+                MessageBox.Show("Выберите строку в таблице 'Запрошены'.");
+                return;
+            }
+
+            // Берём ID заявки из колонки 
+            int requestId = Convert.ToInt32(dgvRequests.CurrentRow.Cells["№"].Value);
+
+            var confirm = MessageBox.Show(
+                $"Удалить заявку №{requestId}?",
+                "Подтверждение",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+
+            if (confirm != DialogResult.Yes)
+                return;
+
+            try
+            {
+                using (var con = new SqlConnection(ConnStr))
+                using (var cmd = new SqlCommand(@"
+BEGIN TRAN;
+
+-- сначала удаляем историю статусов, потому что она с FK на Supply_Request
+DELETE FROM Supply_Request_Status_History
+WHERE RequestID = @rid;
+
+-- потом саму заявку
+DELETE FROM Supply_Request
+WHERE ID = @rid AND Order_NaryadID = @orderId;
+
+COMMIT;
+", con))
+                {
+                    cmd.Parameters.AddWithValue("@rid", requestId);
+                    cmd.Parameters.AddWithValue("@orderId", _orderId);
+
+                    con.Open();
+                    int affected = cmd.ExecuteNonQuery();
+
+
+                }
+
+                LoadRequested();
+                MessageBox.Show("Запись удалена.");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Не удалось удалить запись:\n" + ex.Message);
+            }
+        }
+
+    }
+}
+
+ReportPeriodForm.cs
+
+using System;
+using System.Data;
+using System.Data.SqlClient;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Windows.Forms;
+using System.Security;
+using System.IO;
+
+namespace AutoDetailingApp
+{
+    public partial class ReportPeriodForm : Form
+    {
+        private const string ConnStr =
+            @"Server=localhost;Database=AutoDetailing;Trusted_Connection=True;";
+
+        private DataTable _reportTable;
+
+        public ReportPeriodForm()
+        {
+            InitializeComponent();
+
+            StartPosition = FormStartPosition.CenterParent;
+            Text = "Отчёт за период";
+
+            dtFrom.Value = new DateTime(DateTime.Today.Year, DateTime.Today.Month, 1);
+            dtTo.Value = DateTime.Today;
+
+            SetupGrid();
+        }
+
+        private void SetupGrid()
+        {
+            dgvReport.ReadOnly = true;
+            dgvReport.AllowUserToAddRows = false;
+            dgvReport.AllowUserToDeleteRows = false;
+            dgvReport.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            dgvReport.MultiSelect = false;
+            dgvReport.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+        }
+
+        private void btnShow_Click(object sender, EventArgs e)
+        {
+            try
+            {
+                DateTime from = dtFrom.Value.Date;
+                DateTime to = dtTo.Value.Date;
+
+                if (from > to)
+                {
+                    MessageBox.Show("Дата 'с' не может быть позже даты 'по'.");
+                    return;
+                }
+
+                LoadReport(from, to);
+                LoadTotals(from, to);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка формирования отчёта:\n" + ex.Message,
+                    "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void LoadReport(DateTime from, DateTime to)
+        {
+            const string sql = @"
+SELECT
+    wo.Id AS [№ заказ-наряда],
+    wo.CreatedAt AS [Создан],
+    wo.PlannedFinish AS [План. окончание],
+    wo.ActualFinish AS [Завершён],
+    u.FullName AS [Исполнитель],
+    c.FullName AS [Клиент],
+    c.Phone AS [Телефон],
+    (v.Brand + N' ' + v.Model + N' (' + v.RegPlate + N')') AS [Автомобиль],
+    req.Description AS [Описание],
+    ISNULL(svc.ServiceCount, 0) AS [Услуг],
+    ISNULL(mat.MaterialCount, 0) AS [Материалов],
+    CAST(ISNULL(svc.ServiceSum, 0) AS decimal(18,2)) AS [Сумма услуг],
+    CAST(ISNULL(mat.MaterialSum, 0) AS decimal(18,2)) AS [Сумма материалов],
+    CAST(ISNULL(svc.ServiceSum, 0) + ISNULL(mat.MaterialSum, 0) - ISNULL(wo.Discount, 0) AS decimal(18,2)) AS [Итого],
+CASE
+    WHEN wo.ActualFinish IS NULL THEN NULL
+    ELSE DATEDIFF(DAY, CAST(wo.CreatedAt AS date), CAST(wo.ActualFinish AS date))+1
+END AS [Дней в работе]
+FROM dbo.WorkOrder wo
+JOIN dbo.Request req ON req.Id = wo.RequestId
+JOIN dbo.Client c ON c.Id = req.ClientId
+JOIN dbo.Vehicle v ON v.Id = req.VehicleId
+LEFT JOIN dbo.[User] u ON u.Id = wo.ResponsibleUserId
+OUTER APPLY
+(
+    SELECT
+        COUNT(*) AS ServiceCount,
+        SUM(wos.Qty * wos.Price) AS ServiceSum
+    FROM dbo.WorkOrderService wos
+    WHERE wos.WorkOrderId = wo.Id
+) svc
+OUTER APPLY
+(
+    SELECT
+        COUNT(*) AS MaterialCount,
+        SUM(wom.Qty * wom.Price) AS MaterialSum
+    FROM dbo.WorkOrderMaterial wom
+    WHERE wom.WorkOrderId = wo.Id
+) mat
+WHERE wo.ActualFinish IS NOT NULL
+  AND CAST(wo.ActualFinish AS date) BETWEEN @from AND @to
+ORDER BY wo.ActualFinish DESC, wo.Id DESC;";
+
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            using (var da = new SqlDataAdapter(cmd))
+            {
+                cmd.Parameters.Add("@from", SqlDbType.Date).Value = from;
+                cmd.Parameters.Add("@to", SqlDbType.Date).Value = to;
+
+                _reportTable = new DataTable();
+                da.Fill(_reportTable);
+
+                dgvReport.DataSource = _reportTable;
+            }
+        }
+
+        private void LoadTotals(DateTime from, DateTime to)
+        {
+            const string sql = @"
+SELECT
+    COUNT(*) AS CompletedCount,
+    CAST(ISNULL(SUM(ISNULL(svc.ServiceSum, 0) + ISNULL(mat.MaterialSum, 0) - ISNULL(wo.Discount, 0)), 0) AS decimal(18,2)) AS Revenue,
+    CAST(
+        CASE
+            WHEN COUNT(*) = 0 THEN 0
+            ELSE ISNULL(SUM(ISNULL(svc.ServiceSum, 0) + ISNULL(mat.MaterialSum, 0) - ISNULL(wo.Discount, 0)), 0) / COUNT(*)
+        END
+        AS decimal(18,2)
+    ) AS AvgCheck
+FROM dbo.WorkOrder wo
+OUTER APPLY
+(
+    SELECT SUM(wos.Qty * wos.Price) AS ServiceSum
+    FROM dbo.WorkOrderService wos
+    WHERE wos.WorkOrderId = wo.Id
+) svc
+OUTER APPLY
+(
+    SELECT SUM(wom.Qty * wom.Price) AS MaterialSum
+    FROM dbo.WorkOrderMaterial wom
+    WHERE wom.WorkOrderId = wo.Id
+) mat
+WHERE wo.ActualFinish IS NOT NULL
+  AND CAST(wo.ActualFinish AS date) BETWEEN @from AND @to;";
+
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            {
+                cmd.Parameters.Add("@from", SqlDbType.Date).Value = from;
+                cmd.Parameters.Add("@to", SqlDbType.Date).Value = to;
+
+                con.Open();
+
+                using (var r = cmd.ExecuteReader())
+                {
+                    if (r.Read())
+                    {
+                        int cnt = r["CompletedCount"] == DBNull.Value ? 0 : Convert.ToInt32(r["CompletedCount"]);
+                        decimal revenue = r["Revenue"] == DBNull.Value ? 0m : Convert.ToDecimal(r["Revenue"]);
+                        decimal avgCheck = r["AvgCheck"] == DBNull.Value ? 0m : Convert.ToDecimal(r["AvgCheck"]);
+
+                        lblTotal.Text =
+                            $"Завершено заказов: {cnt}    " +
+                            $"Выручка: {revenue:0.00}    " +
+                            $"Средний чек: {avgCheck:0.00}";
+                    }
+                    else
+                    {
+                        lblTotal.Text = "Итоги не найдены.";
+                    }
+                }
+            }
+        }
+
+        private void btnSave_Click(object sender, EventArgs e)
+        {
+            try
+            {
+                if (_reportTable == null || _reportTable.Rows.Count == 0)
+                {
+                    MessageBox.Show("Сначала сформируйте отчёт кнопкой 'Показать'.");
+                    return;
+                }
+
+                using (var sfd = new SaveFileDialog())
+                {
+                    sfd.Filter = "CSV файл (*.csv)|*.csv";
+                    sfd.FileName = $"Report_{dtFrom.Value:yyyyMMdd}_{dtTo.Value:yyyyMMdd}.csv";
+
+                    if (sfd.ShowDialog(this) != DialogResult.OK)
+                        return;
+
+                    SaveToCsv(_reportTable, sfd.FileName,
+                        $"Отчёт за период {dtFrom.Value:dd.MM.yyyy} - {dtTo.Value:dd.MM.yyyy}",
+                        lblTotal.Text);
+
+                    MessageBox.Show("Файл CSV сохранён.", "Готово",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка сохранения файла:\n" + ex.Message,
+                    "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void SaveDataTableToExcelXml(DataTable dt, string filePath, string title, string totals)
+        {
+            var sb = new StringBuilder();
+
+            sb.AppendLine(@"<?xml version=""1.0""?>");
+            sb.AppendLine(@"<?mso-application progid=""Excel.Sheet""?>");
+            sb.AppendLine(@"<Workbook xmlns=""urn:schemas-microsoft-com:office:spreadsheet""
+    xmlns:o=""urn:schemas-microsoft-com:office:office""
+    xmlns:x=""urn:schemas-microsoft-com:office:excel""
+    xmlns:ss=""urn:schemas-microsoft-com:office:spreadsheet""
+    xmlns:html=""http://www.w3.org/TR/REC-html40"">");
+
+            sb.AppendLine(@"<Styles>
+    <Style ss:ID=""Default"" ss:Name=""Normal"">
+      <Alignment ss:Vertical=""Bottom""/>
+      <Borders/>
+      <Font/>
+      <Interior/>
+      <NumberFormat/>
+      <Protection/>
+    </Style>
+    <Style ss:ID=""Title"">
+      <Font ss:Bold=""1"" ss:Size=""14""/>
+    </Style>
+    <Style ss:ID=""Header"">
+      <Font ss:Bold=""1""/>
+      <Interior ss:Color=""#D9EAF7"" ss:Pattern=""Solid""/>
+      <Borders>
+        <Border ss:Position=""Bottom"" ss:LineStyle=""Continuous"" ss:Weight=""1""/>
+        <Border ss:Position=""Left"" ss:LineStyle=""Continuous"" ss:Weight=""1""/>
+        <Border ss:Position=""Right"" ss:LineStyle=""Continuous"" ss:Weight=""1""/>
+        <Border ss:Position=""Top"" ss:LineStyle=""Continuous"" ss:Weight=""1""/>
+      </Borders>
+    </Style>
+    <Style ss:ID=""Cell"">
+      <Borders>
+        <Border ss:Position=""Bottom"" ss:LineStyle=""Continuous"" ss:Weight=""1""/>
+        <Border ss:Position=""Left"" ss:LineStyle=""Continuous"" ss:Weight=""1""/>
+        <Border ss:Position=""Right"" ss:LineStyle=""Continuous"" ss:Weight=""1""/>
+        <Border ss:Position=""Top"" ss:LineStyle=""Continuous"" ss:Weight=""1""/>
+      </Borders>
+    </Style>
+  </Styles>");
+
+            sb.AppendLine(@"<Worksheet ss:Name=""Отчёт"">");
+            sb.AppendLine(@"<Table>");
+
+            sb.AppendLine($@"<Row><Cell ss:MergeAcross=""{Math.Max(dt.Columns.Count - 1, 0)}"" ss:StyleID=""Title""><Data ss:Type=""String"">{EscapeXml(title)}</Data></Cell></Row>");
+            sb.AppendLine($@"<Row><Cell ss:MergeAcross=""{Math.Max(dt.Columns.Count - 1, 0)}""><Data ss:Type=""String"">{EscapeXml(totals)}</Data></Cell></Row>");
+            sb.AppendLine(@"<Row/>");
+
+            sb.AppendLine("<Row>");
+            foreach (DataColumn col in dt.Columns)
+            {
+                sb.AppendLine($@"<Cell ss:StyleID=""Header""><Data ss:Type=""String"">{EscapeXml(col.ColumnName)}</Data></Cell>");
+            }
+            sb.AppendLine("</Row>");
+
+            foreach (DataRow row in dt.Rows)
+            {
+                sb.AppendLine("<Row>");
+                foreach (DataColumn col in dt.Columns)
+                {
+                    object value = row[col];
+                    string type = GetExcelType(value);
+                    string text = FormatCellValue(value);
+
+                    sb.AppendLine($@"<Cell ss:StyleID=""Cell""><Data ss:Type=""{type}"">{EscapeXml(text)}</Data></Cell>");
+                }
+                sb.AppendLine("</Row>");
+            }
+
+            sb.AppendLine(@"</Table>");
+            sb.AppendLine(@"</Worksheet>");
+            sb.AppendLine(@"</Workbook>");
+
+            File.WriteAllText(filePath, sb.ToString(), Encoding.UTF8);
+        }
+
+        private string GetExcelType(object value)
+        {
+            if (value == null || value == DBNull.Value)
+                return "String";
+
+            Type t = value.GetType();
+
+            if (t == typeof(byte) || t == typeof(short) || t == typeof(int) || t == typeof(long) ||
+                t == typeof(float) || t == typeof(double) || t == typeof(decimal))
+                return "Number";
+
+            if (t == typeof(DateTime))
+                return "DateTime";
+
+            return "String";
+        }
+
+        private string FormatCellValue(object value)
+        {
+            if (value == null || value == DBNull.Value)
+                return "";
+
+            if (value is DateTime dt)
+                return dt.ToString("yyyy-MM-ddTHH:mm:ss.000");
+
+            if (value is decimal dec)
+                return dec.ToString(CultureInfo.InvariantCulture);
+
+            if (value is double dbl)
+                return dbl.ToString(CultureInfo.InvariantCulture);
+
+            if (value is float fl)
+                return fl.ToString(CultureInfo.InvariantCulture);
+
+            return value.ToString();
+        }
+
+        private string EscapeXml(string text)
+        {
+            return SecurityElement.Escape(text ?? "") ?? "";
+        }
+
+        private void SaveToCsv(DataTable dt, string filePath, string title, string totals)
+        {
+            var sb = new StringBuilder();
+
+            sb.AppendLine(title);
+            sb.AppendLine(totals);
+            sb.AppendLine();
+
+            // Заголовки
+            for (int i = 0; i < dt.Columns.Count; i++)
+            {
+                sb.Append(EscapeCsv(dt.Columns[i].ColumnName));
+                if (i < dt.Columns.Count - 1)
+                    sb.Append(";");
+            }
+            sb.AppendLine();
+
+            // Данные
+            foreach (DataRow row in dt.Rows)
+            {
+                for (int i = 0; i < dt.Columns.Count; i++)
+                {
+                    string value = "";
+
+                    if (row[i] != DBNull.Value)
+                    {
+                        if (row[i] is DateTime dtValue)
+                            value = dtValue.ToString("dd.MM.yyyy HH:mm");
+                        else if (row[i] is decimal decValue)
+                            value = decValue.ToString("0.00");
+                        else
+                            value = row[i].ToString();
+                    }
+
+                    sb.Append(EscapeCsv(value));
+
+                    if (i < dt.Columns.Count - 1)
+                        sb.Append(";");
+                }
+
+                sb.AppendLine();
+            }
+
+            File.WriteAllText(filePath, sb.ToString(), Encoding.UTF8);
+        }
+
+        private string EscapeCsv(string value)
+        {
+            if (value == null)
+                return "";
+
+            bool mustQuote = value.Contains(";") || value.Contains("\"") || value.Contains("\n") || value.Contains("\r");
+
+            value = value.Replace("\"", "\"\"");
+
+            return mustQuote ? $"\"{value}\"" : value;
+        }
+
+    }
+}
+
+RequestCreateForm.cs
+
+using System;
+using System.Collections.Generic;
+using System.Data;
+using System.Data.SqlClient;
+using System.Drawing;
+using System.IO;
+using System.Text.RegularExpressions;
+using System.Windows.Forms;
+
+namespace AutoDetailingApp
+{
+    public partial class RequestCreateForm : Form
+    {
+        private const string ConnStr =
+            @"Server=localhost;Database=AutoDetailing;Trusted_Connection=True;";
+
+        private readonly int _currentUserId;
+
+        private bool _clientComboInternalUpdate = false;
+        private int? _selectedClientId = null;
+
+        private readonly List<VehicleInfo> _vehicles = new List<VehicleInfo>();
+        private int _currentVehicleIndex = -1;
+
+        private readonly List<string> _photoPaths = new List<string>();
+
+        public int? CreatedRequestId { get; private set; }
+
+        public RequestCreateForm(int currentUserId)
+        {
+            InitializeComponent();
+
+            _currentUserId = currentUserId;
+
+            StartPosition = FormStartPosition.CenterParent;
+            Text = "Новая заявка";
+
+            InitYear();
+            InitClientCombo();
+            LoadInitialClients();
+            InitPhotoDialog();
+            InitPhotoList();
+            UpdateVehicleButtons();
+        }
+
+        private void InitYear()
+        {
+            nudYear.Minimum = 0;
+            nudYear.Maximum = DateTime.Now.Year + 1;
+            nudYear.Value = 0;
+        }
+
+        private void InitClientCombo()
+        {
+            cbClient.DropDownStyle = ComboBoxStyle.DropDown;
+
+            cbClient.TextUpdate += cbClient_TextUpdate;
+            cbClient.SelectionChangeCommitted += cbClient_SelectionChangeCommitted;
+            cbClient.Leave += cbClient_Leave;
+        }
+
+        private void InitPhotoDialog()
+        {
+            if (openFileDialogPhotos == null) return;
+
+            openFileDialogPhotos.Multiselect = true;
+            openFileDialogPhotos.Filter =
+                "Изображения|*.jpg;*.jpeg;*.png;*.bmp;*.webp|Все файлы|*.*";
+            openFileDialogPhotos.Title = "Выберите фото";
+        }
+
+        private void InitPhotoList()
+        {
+            if (lstPhotos == null) return;
+
+            lstPhotos.DisplayMember = "DisplayName";
+            lstPhotos.ValueMember = "FullPath";
+            lstPhotos.SelectedIndexChanged += lstPhotos_SelectedIndexChanged;
+        }
+
+        // =========================
+        // Поиск и выбор клиента
+        // =========================
+
+        private void cbClient_TextUpdate(object sender, EventArgs e)
+        {
+            if (_clientComboInternalUpdate) return;
+
+            string text = cbClient.Text.Trim();
+
+            _selectedClientId = null;
+            _vehicles.Clear();
+            _currentVehicleIndex = -1;
+            ClearVehicleFields();
+            UpdateVehicleButtons();
+
+            if (text.Length < 2)
+            {
+                RefillClientCombo(new List<ClientSearchItem>(), text, false);
+                return;
+            }
+
+            var clients = FindClientsByName(text);
+            RefillClientCombo(clients, text, clients.Count > 0);
+        }
+
+        private void cbClient_SelectionChangeCommitted(object sender, EventArgs e)
+        {
+            if (cbClient.SelectedItem is ClientSearchItem item)
+            {
+                LoadClient(item.Id);
+            }
+        }
+
+        private void cbClient_Leave(object sender, EventArgs e)
+        {
+            if (_selectedClientId.HasValue) return;
+
+            string text = cbClient.Text.Trim();
+            if (string.IsNullOrWhiteSpace(text)) return;
+
+            var clients = FindClientsByName(text);
+            foreach (var client in clients)
+            {
+                if (string.Equals(client.FullName.Trim(), text, StringComparison.OrdinalIgnoreCase))
+                {
+                    LoadClient(client.Id);
+                    return;
+                }
+            }
+        }
+
+        private List<ClientSearchItem> FindClientsByName(string fullNamePart)
+        {
+            const string sql = @"
+SELECT TOP 20
+    Id,
+    FullName,
+    Phone
+FROM dbo.Client
+WHERE FullName LIKE @q
+ORDER BY FullName;";
+
+            var result = new List<ClientSearchItem>();
+
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            {
+                cmd.Parameters.AddWithValue("@q", "%" + fullNamePart + "%");
+                con.Open();
+
+                using (var reader = cmd.ExecuteReader())
+                {
+                    while (reader.Read())
+                    {
+                        result.Add(new ClientSearchItem
+                        {
+                            Id = Convert.ToInt32(reader["Id"]),
+                            FullName = reader["FullName"].ToString(),
+                            Phone = reader["Phone"] == DBNull.Value ? "" : reader["Phone"].ToString()
+                        });
+                    }
+                }
+            }
+
+            return result;
+        }
+
+        private void RefillClientCombo(List<ClientSearchItem> clients, string typedText, bool openDropDown)
+        {
+            _clientComboInternalUpdate = true;
+
+            try
+            {
+                cbClient.BeginUpdate();
+                cbClient.Items.Clear();
+
+                foreach (var client in clients)
+                    cbClient.Items.Add(client);
+
+                cbClient.Text = typedText;
+                cbClient.SelectionStart = cbClient.Text.Length;
+                cbClient.SelectionLength = 0;
+
+                cbClient.DroppedDown = openDropDown;
+            }
+            finally
+            {
+                cbClient.EndUpdate();
+                _clientComboInternalUpdate = false;
+            }
+        }
+
+        private void LoadClient(int clientId)
+        {
+            const string sqlClient = @"
+SELECT TOP 1
+    Id,
+    FullName,
+    Passport,
+    Phone,
+    Email
+FROM dbo.Client
+WHERE Id = @id;";
+
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sqlClient, con))
+            {
+                cmd.Parameters.AddWithValue("@id", clientId);
+                con.Open();
+
+                using (var reader = cmd.ExecuteReader())
+                {
+                    if (!reader.Read())
+                        throw new Exception("Клиент не найден.");
+
+                    _selectedClientId = clientId;
+
+                    _clientComboInternalUpdate = true;
+                    cbClient.Text = reader["FullName"].ToString();
+                    _clientComboInternalUpdate = false;
+
+                    txtPassport.Text = reader["Passport"] == DBNull.Value ? "" : reader["Passport"].ToString();
+                    txtPhone.Text = reader["Phone"] == DBNull.Value ? "" : reader["Phone"].ToString();
+                    txtEmail.Text = reader["Email"] == DBNull.Value ? "" : reader["Email"].ToString();
+                }
+            }
+
+            LoadVehiclesForClient(clientId);
+        }
+
+        private void LoadVehiclesForClient(int clientId)
+        {
+            const string sql = @"
+SELECT
+    Id,
+    Brand,
+    Model,
+    [Year],
+    Vin,
+    RegPlate
+FROM dbo.Vehicle
+WHERE ClientId = @clientId
+ORDER BY Brand, Model, [Year], Id;";
+
+            _vehicles.Clear();
+            _currentVehicleIndex = -1;
+
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            {
+                cmd.Parameters.AddWithValue("@clientId", clientId);
+                con.Open();
+
+                using (var reader = cmd.ExecuteReader())
+                {
+                    while (reader.Read())
+                    {
+                        _vehicles.Add(new VehicleInfo
+                        {
+                            Id = Convert.ToInt32(reader["Id"]),
+                            Brand = reader["Brand"].ToString(),
+                            Model = reader["Model"].ToString(),
+                            Year = reader["Year"] == DBNull.Value ? DateTime.Now.Year : Convert.ToInt32(reader["Year"]),
+                            Vin = reader["Vin"] == DBNull.Value ? "" : reader["Vin"].ToString(),
+                            RegPlate = reader["RegPlate"] == DBNull.Value ? "" : reader["RegPlate"].ToString()
+                        });
+                    }
+                }
+            }
+
+            if (_vehicles.Count > 0)
+            {
+                _currentVehicleIndex = 0;
+                ShowCurrentVehicle();
+            }
+            else
+            {
+                ClearVehicleFields();
+            }
+
+            UpdateVehicleButtons();
+        }
+
+        private void ShowCurrentVehicle()
+        {
+            if (_currentVehicleIndex < 0 || _currentVehicleIndex >= _vehicles.Count)
+            {
+                ClearVehicleFields();
+                return;
+            }
+
+            var v = _vehicles[_currentVehicleIndex];
+
+            txtBrand.Text = v.Brand;
+            txtModel.Text = v.Model;
+            nudYear.Value = Math.Max(nudYear.Minimum, Math.Min(nudYear.Maximum, v.Year));
+            txtVin.Text = v.Vin;
+            txtReg.Text = v.RegPlate;
+        }
+
+        private void ClearVehicleFields()
+        {
+            txtBrand.Clear();
+            txtModel.Clear();
+            nudYear.Value = 0;
+            txtVin.Clear();
+            txtReg.Clear();
+        }
+
+        private void UpdateVehicleButtons()
+        {
+            bool canMove = _vehicles.Count > 1;
+
+            if (btnPrevVehicle != null)
+                btnPrevVehicle.Enabled = canMove && _currentVehicleIndex > 0;
+
+            if (btnNextVehicle != null)
+                btnNextVehicle.Enabled = canMove && _currentVehicleIndex >= 0 && _currentVehicleIndex < _vehicles.Count - 1;
+        }
+
+        private void btnPrevVehicle_Click(object sender, EventArgs e)
+        {
+            if (_vehicles.Count == 0 || _currentVehicleIndex <= 0) return;
+
+            _currentVehicleIndex--;
+            ShowCurrentVehicle();
+            UpdateVehicleButtons();
+        }
+
+        private void btnNextVehicle_Click(object sender, EventArgs e)
+        {
+            if (_vehicles.Count == 0 || _currentVehicleIndex >= _vehicles.Count - 1) return;
+
+            _currentVehicleIndex++;
+            ShowCurrentVehicle();
+            UpdateVehicleButtons();
+        }
+
+        // =========================
+        // Фото
+        // =========================
+
+        private void btnAddPhoto_Click(object sender, EventArgs e)
+        {
+            if (openFileDialogPhotos.ShowDialog(this) != DialogResult.OK)
+                return;
+
+            foreach (string path in openFileDialogPhotos.FileNames)
+            {
+                if (!_photoPaths.Contains(path))
+                    _photoPaths.Add(path);
+            }
+
+            RefreshPhotoList();
+
+            if (lstPhotos.Items.Count > 0 && lstPhotos.SelectedIndex < 0)
+                lstPhotos.SelectedIndex = 0;
+        }
+
+        private void btnRemovePhoto_Click(object sender, EventArgs e)
+        {
+            if (lstPhotos.SelectedItem is PhotoItem item)
+            {
+                _photoPaths.Remove(item.FullPath);
+                RefreshPhotoList();
+                ClearPhotoPreview();
+            }
+        }
+
+        private void RefreshPhotoList()
+        {
+            lstPhotos.Items.Clear();
+
+            foreach (string path in _photoPaths)
+            {
+                lstPhotos.Items.Add(new PhotoItem
+                {
+                    FullPath = path,
+                    DisplayName = Path.GetFileName(path)
+                });
+            }
+        }
+
+        private void lstPhotos_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            if (lstPhotos.SelectedItem is PhotoItem item)
+                ShowPhotoPreview(item.FullPath);
+            else
+                ClearPhotoPreview();
+        }
+
+        private void ShowPhotoPreview(string path)
+        {
+            try
+            {
+                ClearPhotoPreview();
+
+                if (!File.Exists(path))
+                    return;
+
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read))
+                using (var img = Image.FromStream(fs))
+                {
+                    picPhotoPreview.Image = new Bitmap(img);
+                }
+
+                picPhotoPreview.SizeMode = PictureBoxSizeMode.Zoom;
+            }
+            catch
+            {
+                ClearPhotoPreview();
+            }
+        }
+
+        private void ClearPhotoPreview()
+        {
+            if (picPhotoPreview.Image != null)
+            {
+                var old = picPhotoPreview.Image;
+                picPhotoPreview.Image = null;
+                old.Dispose();
+            }
+        }
+
+        // =========================
+        // Сохранение
+        // =========================
+
+        private void btnSave_Click(object sender, EventArgs e)
+        {
+            try
+            {
+                string fio = cbClient.Text.Trim();
+                string passport = txtPassport.Text.Trim();
+                string phone = txtPhone.Text.Trim();
+                string email = txtEmail.Text.Trim();
+
+                string brand = txtBrand.Text.Trim();
+                string model = txtModel.Text.Trim();
+                int year = (int)nudYear.Value;
+                string vin = txtVin.Text.Trim().ToUpperInvariant();
+                string reg = txtReg.Text.Trim().ToUpperInvariant();
+
+                string description = txtComment.Text.Trim();
+                int priority = 1;
+
+                ValidateFormData(fio, passport, phone, email, brand, model, vin, reg, description);
+
+                using (var con = new SqlConnection(ConnStr))
+                {
+                    con.Open();
+
+                    using (var tx = con.BeginTransaction())
+                    {
+                        try
+                        {
+                            int statusNewId = GetStatusIdByName(con, tx, "Новая");
+
+                            int clientId = GetOrCreateOrUpdateClient(con, tx, fio, passport, phone, email);
+                            int vehicleId = GetOrCreateOrUpdateVehicle(con, tx, clientId, brand, model, year, vin, reg);
+
+                            int requestId = InsertRequest(con, tx, clientId, vehicleId, description, priority, statusNewId);
+                            InsertRequestStatusHistory(con, tx, requestId, statusNewId);
+                            SaveRequestPhotos(con, tx, requestId);
+
+                            tx.Commit();
+
+                            CreatedRequestId = requestId;
+
+                            MessageBox.Show("Заявка создана.", "Готово",
+                                MessageBoxButtons.OK, MessageBoxIcon.Information);
+
+                            DialogResult = DialogResult.OK;
+                            Close();
+                        }
+                        catch
+                        {
+                            tx.Rollback();
+                            throw;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка создания заявки:\n" + ex.Message, "Ошибка",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void ValidateFormData(
+            string fio,
+            string passport,
+            string phone,
+            string email,
+            string brand,
+            string model,
+            string vin,
+            string reg,
+            string description)
+        {
+            if (!IsValidFullName(fio))
+                throw new Exception("ФИО клиента: допустимы буквы, пробелы и дефис.");
+
+            if (!string.IsNullOrWhiteSpace(passport) && !IsDigitsOnly(passport, 10, 10))
+                throw new Exception("Паспорт: ровно 10 цифр.");
+
+            if (!IsDigitsOnly(phone, 10, 12))
+                throw new Exception("Телефон: от 10 до 12 цифр.");
+
+            if (!IsValidEmail(email))
+                throw new Exception("Email указан некорректно.");
+
+            if (!IsValidBrandOrModel(brand))
+                throw new Exception("Марка указана некорректно.");
+
+            if (!IsValidBrandOrModel(model))
+                throw new Exception("Модель указана некорректно.");
+
+            if (!IsValidVin(vin))
+                throw new Exception("VIN: 17 символов, латиница и цифры.");
+
+            if (string.IsNullOrWhiteSpace(reg))
+                throw new Exception("Госномер: заполните поле.");
+
+            if (!IsValidDescription(description))
+                throw new Exception("Описание: допустимы буквы, цифры, пробелы и основные знаки.");
+        }
+
+        private int GetStatusIdByName(SqlConnection con, SqlTransaction tx, string statusName)
+        {
+            const string sql = @"SELECT TOP 1 Id FROM dbo.Status WHERE Name = @name;";
+
+            using (var cmd = new SqlCommand(sql, con, tx))
+            {
+                cmd.Parameters.AddWithValue("@name", statusName);
+                object v = cmd.ExecuteScalar();
+
+                if (v == null || v == DBNull.Value)
+                    throw new Exception($"Статус '{statusName}' не найден в таблице Status.");
+
+                return Convert.ToInt32(v);
+            }
+        }
+
+        private int GetOrCreateOrUpdateClient(
+            SqlConnection con,
+            SqlTransaction tx,
+            string fullName,
+            string passport,
+            string phone,
+            string email)
+        {
+            int clientId;
+
+            if (_selectedClientId.HasValue)
+            {
+                clientId = _selectedClientId.Value;
+            }
+            else
+            {
+                const string sqlFind = @"
+SELECT TOP 1 Id
+FROM dbo.Client
+WHERE Phone = @phone
+   OR (FullName = @fullName AND ISNULL(Passport, '') = ISNULL(@passport, ''));";
+
+                using (var cmd = new SqlCommand(sqlFind, con, tx))
+                {
+                    cmd.Parameters.AddWithValue("@phone", phone);
+                    cmd.Parameters.AddWithValue("@fullName", fullName);
+                    cmd.Parameters.AddWithValue("@passport",
+                        string.IsNullOrWhiteSpace(passport) ? (object)DBNull.Value : passport);
+
+                    object existingId = cmd.ExecuteScalar();
+                    clientId = (existingId == null || existingId == DBNull.Value)
+                        ? 0
+                        : Convert.ToInt32(existingId);
+                }
+
+                if (clientId == 0)
+                {
+                    const string sqlInsert = @"
+INSERT INTO dbo.Client (FullName, Passport, Phone, Email)
+VALUES (@fullName, @passport, @phone, @email);
+SELECT SCOPE_IDENTITY();";
+
+                    using (var cmd = new SqlCommand(sqlInsert, con, tx))
+                    {
+                        cmd.Parameters.AddWithValue("@fullName", fullName);
+                        cmd.Parameters.AddWithValue("@passport",
+                            string.IsNullOrWhiteSpace(passport) ? (object)DBNull.Value : passport);
+                        cmd.Parameters.AddWithValue("@phone", phone);
+                        cmd.Parameters.AddWithValue("@email",
+                            string.IsNullOrWhiteSpace(email) ? (object)DBNull.Value : email);
+
+                        clientId = Convert.ToInt32(cmd.ExecuteScalar());
+                    }
+
+                    _selectedClientId = clientId;
+                    return clientId;
+                }
+            }
+
+            const string sqlUpdate = @"
+UPDATE dbo.Client
+SET FullName = @fullName,
+    Passport = @passport,
+    Phone = @phone,
+    Email = @email
+WHERE Id = @id;";
+
+            using (var cmd = new SqlCommand(sqlUpdate, con, tx))
+            {
+                cmd.Parameters.AddWithValue("@id", clientId);
+                cmd.Parameters.AddWithValue("@fullName", fullName);
+                cmd.Parameters.AddWithValue("@passport",
+                    string.IsNullOrWhiteSpace(passport) ? (object)DBNull.Value : passport);
+                cmd.Parameters.AddWithValue("@phone", phone);
+                cmd.Parameters.AddWithValue("@email",
+                    string.IsNullOrWhiteSpace(email) ? (object)DBNull.Value : email);
+
+                cmd.ExecuteNonQuery();
+            }
+
+            _selectedClientId = clientId;
+            return clientId;
+        }
+
+        private int GetOrCreateOrUpdateVehicle(
+            SqlConnection con,
+            SqlTransaction tx,
+            int clientId,
+            string brand,
+            string model,
+            int year,
+            string vin,
+            string regPlate)
+        {
+            int vehicleId = 0;
+
+            const string sqlFind = @"
+SELECT TOP 1 Id
+FROM dbo.Vehicle
+WHERE ClientId = @clientId
+  AND (Vin = @vin OR RegPlate = @regPlate);";
+
+            using (var cmd = new SqlCommand(sqlFind, con, tx))
+            {
+                cmd.Parameters.AddWithValue("@clientId", clientId);
+                cmd.Parameters.AddWithValue("@vin", vin);
+                cmd.Parameters.AddWithValue("@regPlate", regPlate);
+
+                object existingId = cmd.ExecuteScalar();
+                if (existingId != null && existingId != DBNull.Value)
+                    vehicleId = Convert.ToInt32(existingId);
+            }
+
+            if (vehicleId == 0)
+            {
+                const string sqlInsert = @"
+INSERT INTO dbo.Vehicle (ClientId, Brand, Model, [Year], Vin, RegPlate)
+VALUES (@clientId, @brand, @model, @year, @vin, @regPlate);
+SELECT SCOPE_IDENTITY();";
+
+                using (var cmd = new SqlCommand(sqlInsert, con, tx))
+                {
+                    cmd.Parameters.AddWithValue("@clientId", clientId);
+                    cmd.Parameters.AddWithValue("@brand", brand);
+                    cmd.Parameters.AddWithValue("@model", model);
+                    cmd.Parameters.AddWithValue("@year", year);
+                    cmd.Parameters.AddWithValue("@vin", vin);
+                    cmd.Parameters.AddWithValue("@regPlate", regPlate);
+
+                    vehicleId = Convert.ToInt32(cmd.ExecuteScalar());
+                }
+
+                return vehicleId;
+            }
+
+            const string sqlUpdate = @"
+UPDATE dbo.Vehicle
+SET Brand = @brand,
+    Model = @model,
+    [Year] = @year,
+    Vin = @vin,
+    RegPlate = @regPlate
+WHERE Id = @id;";
+
+            using (var cmd = new SqlCommand(sqlUpdate, con, tx))
+            {
+                cmd.Parameters.AddWithValue("@id", vehicleId);
+                cmd.Parameters.AddWithValue("@brand", brand);
+                cmd.Parameters.AddWithValue("@model", model);
+                cmd.Parameters.AddWithValue("@year", year);
+                cmd.Parameters.AddWithValue("@vin", vin);
+                cmd.Parameters.AddWithValue("@regPlate", regPlate);
+
+                cmd.ExecuteNonQuery();
+            }
+
+            return vehicleId;
+        }
+
+        private int InsertRequest(
+            SqlConnection con,
+            SqlTransaction tx,
+            int clientId,
+            int vehicleId,
+            string description,
+            int priority,
+            int statusId)
+        {
+            const string sql = @"
+INSERT INTO dbo.Request (ClientId, VehicleId, CreatedAt, Description, Priority, StatusId)
+VALUES (@clientId, @vehicleId, SYSUTCDATETIME(), @description, @priority, @statusId);
+SELECT SCOPE_IDENTITY();";
+
+            using (var cmd = new SqlCommand(sql, con, tx))
+            {
+                cmd.Parameters.AddWithValue("@clientId", clientId);
+                cmd.Parameters.AddWithValue("@vehicleId", vehicleId);
+                cmd.Parameters.AddWithValue("@description", description);
+                cmd.Parameters.AddWithValue("@priority", priority);
+                cmd.Parameters.AddWithValue("@statusId", statusId);
+
+                return Convert.ToInt32(cmd.ExecuteScalar());
+            }
+        }
+
+        private void InsertRequestStatusHistory(
+            SqlConnection con,
+            SqlTransaction tx,
+            int requestId,
+            int statusId)
+        {
+            const string sql = @"
+INSERT INTO dbo.RequestStatusHistory (RequestId, StatusId, ChangedAt, Comment, ChangedByUserId)
+VALUES (@requestId, @statusId, SYSUTCDATETIME(), @comment, @userId);";
+
+            using (var cmd = new SqlCommand(sql, con, tx))
+            {
+                cmd.Parameters.AddWithValue("@requestId", requestId);
+                cmd.Parameters.AddWithValue("@statusId", statusId);
+                cmd.Parameters.AddWithValue("@comment", "Заявка создана");
+                cmd.Parameters.AddWithValue("@userId", _currentUserId);
+                cmd.ExecuteNonQuery();
+            }
+        }
+
+        private void SaveRequestPhotos(SqlConnection con, SqlTransaction tx, int requestId)
+        {
+            if (_photoPaths.Count == 0)
+                return;
+
+            string baseFolder = Path.Combine(Application.StartupPath, "RequestPhotos", "req_" + requestId);
+            Directory.CreateDirectory(baseFolder);
+
+            const string sql = @"
+INSERT INTO dbo.RequestPhoto (RequestId, FilePath, Comment, CreatedAt)
+VALUES (@requestId, @filePath, NULL, SYSUTCDATETIME());";
+
+            foreach (string sourcePath in _photoPaths)
+            {
+                if (!File.Exists(sourcePath))
+                    continue;
+
+                string ext = Path.GetExtension(sourcePath);
+                string newFileName = Guid.NewGuid().ToString("N") + ext;
+                string destPath = Path.Combine(baseFolder, newFileName);
+
+                File.Copy(sourcePath, destPath, true);
+
+                using (var cmd = new SqlCommand(sql, con, tx))
+                {
+                    cmd.Parameters.AddWithValue("@requestId", requestId);
+                    cmd.Parameters.AddWithValue("@filePath", destPath);
+                    cmd.ExecuteNonQuery();
+                }
+            }
+        }
+
+        // =========================
+        // Валидация
+        // =========================
+
+        private static bool IsDigitsOnly(string s, int minLen, int maxLen)
+        {
+            if (string.IsNullOrWhiteSpace(s)) return false;
+            s = s.Trim();
+
+            if (s.Length < minLen || s.Length > maxLen) return false;
+
+            foreach (char ch in s)
+                if (!char.IsDigit(ch)) return false;
+
+            return true;
+        }
+
+        private static bool IsValidFullName(string s)
+        {
+            if (string.IsNullOrWhiteSpace(s)) return false;
+            return Regex.IsMatch(s.Trim(), @"^[А-Яа-яЁёA-Za-z\s\-]+$");
+        }
+
+        private static bool IsValidBrandOrModel(string s)
+        {
+            if (string.IsNullOrWhiteSpace(s)) return false;
+            return Regex.IsMatch(s.Trim(), @"^[А-Яа-яЁёA-Za-z0-9\s\-\.\+]+$");
+        }
+
+        private static bool IsValidEmail(string s)
+        {
+            if (string.IsNullOrWhiteSpace(s)) return true;
+            return Regex.IsMatch(s.Trim(), @"^[^@\s]+@[^@\s]+\.[^@\s]+$");
+        }
+
+        private static bool IsValidVin(string s)
+        {
+            if (string.IsNullOrWhiteSpace(s)) return false;
+            return Regex.IsMatch(s.Trim().ToUpperInvariant(), @"^[A-HJ-NPR-Z0-9]{17}$");
+        }
+
+        private static bool IsValidDescription(string s)
+        {
+            if (string.IsNullOrWhiteSpace(s)) return false;
+            return Regex.IsMatch(s.Trim(), @"^[А-Яа-яЁёA-Za-z0-9\s\-\.,:;!\?\(\)\/\\\+№]+$");
+        }
+
+        private void btnCancel_Click(object sender, EventArgs e)
+        {
+            ClearPhotoPreview();
+            DialogResult = DialogResult.Cancel;
+            Close();
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            ClearPhotoPreview();
+            base.OnFormClosed(e);
+        }
+
+        // =========================
+        // Вспомогательные классы
+        // =========================
+
+        private sealed class ClientSearchItem
+        {
+            public int Id { get; set; }
+            public string FullName { get; set; }
+            public string Phone { get; set; }
+
+            public override string ToString()
+            {
+                return FullName;
+            }
+        }
+
+        private sealed class VehicleInfo
+        {
+            public int Id { get; set; }
+            public string Brand { get; set; }
+            public string Model { get; set; }
+            public int Year { get; set; }
+            public string Vin { get; set; }
+            public string RegPlate { get; set; }
+        }
+
+        private sealed class PhotoItem
+        {
+            public string FullPath { get; set; }
+            public string DisplayName { get; set; }
+
+            public override string ToString()
+            {
+                return DisplayName;
+            }
+        }
+
+        private void LoadInitialClients()
+        {
+            const string sql = @"
+SELECT TOP 50 Id, FullName, Phone
+FROM dbo.Client
+ORDER BY FullName;";
+
+            cbClient.Items.Clear();
+
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            {
+                con.Open();
+                using (var reader = cmd.ExecuteReader())
+                {
+                    while (reader.Read())
+                    {
+                        cbClient.Items.Add(new ClientSearchItem
+                        {
+                            Id = Convert.ToInt32(reader["Id"]),
+                            FullName = reader["FullName"].ToString(),
+                            Phone = reader["Phone"] == DBNull.Value ? "" : reader["Phone"].ToString()
+                        });
+                    }
+                }
+            }
+
+            cbClient.Text = "";
+        }
+
+
+    }
+}
+
+TaskDetailsForm.cs
+
+using System;
+using System.Collections.Generic;
+using System.Data;
+using System.Data.SqlClient;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Windows.Forms;
+
+namespace AutoDetailingApp
+{
+    public partial class TaskDetailsForm : Form
+    {
+        private const string ConnStr =
+            @"Server=localhost;Database=AutoDetailing;Trusted_Connection=True;";
+
+        private readonly int _workOrderId;
+        private readonly int _role;
+        private readonly int _userId;
+        private readonly string _fio;
+
+        private readonly List<PhotoAfterItem> _photosAfter = new List<PhotoAfterItem>();
+
+        public TaskDetailsForm(int orderId, int role, int userId, string fio)
+        {
+            InitializeComponent();
+
+            _workOrderId = orderId;
+            _role = role;
+            _userId = userId;
+            _fio = fio;
+
+            StartPosition = FormStartPosition.CenterParent;
+            Text = $"Карточка заказ-наряда №{_workOrderId}";
+
+            SetupPositionsGrid();
+            SetupPhotosUi();
+
+            LoadHeaderAndStatus();
+            LoadPositions();
+            LoadPhotosAfter();
+            ApplyButtonsByStatus();
+            SetupPlannedFinishPicker();
+            LoadPlannedFinish();
+        }
+
+        // =========================
+        // Загрузка шапки
+        // =========================
+
+        private void LoadHeaderAndStatus()
+        {
+            const string sql = @"
+SELECT TOP 1
+    wo.Id AS WorkOrderId,
+    wo.CreatedAt,
+    wo.PlannedStart,
+    wo.PlannedFinish,
+    wo.ActualFinish,
+    wo.StatusId,
+    s.Name AS StatusName,
+    u.FullName AS WorkerFIO,
+    c.FullName AS ClientFIO,
+    c.Phone AS ClientPhone,
+    v.Brand,
+    v.Model,
+    v.[Year],
+    v.Vin,
+    v.RegPlate,
+    req.Description,
+    ISNULL(t.Total, 0) AS TotalAmount
+FROM dbo.WorkOrder wo
+JOIN dbo.Request req ON req.Id = wo.RequestId
+JOIN dbo.Client c ON c.Id = req.ClientId
+JOIN dbo.Vehicle v ON v.Id = req.VehicleId
+LEFT JOIN dbo.[User] u ON u.Id = wo.ResponsibleUserId
+LEFT JOIN dbo.Status s ON s.Id = wo.StatusId
+LEFT JOIN dbo.vWorkOrderTotals t ON t.WorkOrderId = wo.Id
+WHERE wo.Id = @id;";
+
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            {
+                cmd.Parameters.AddWithValue("@id", _workOrderId);
+                con.Open();
+
+                using (var reader = cmd.ExecuteReader())
+                {
+                    if (!reader.Read())
+                    {
+                        MessageBox.Show("Заказ-наряд не найден.", "Ошибка",
+                            MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        Close();
+                        return;
+                    }
+
+                    string createdAt = FormatDateTime(reader["CreatedAt"]);
+                    string plannedStart = FormatDateTime(reader["PlannedStart"]);
+                    string plannedFinish = FormatDateTime(reader["PlannedFinish"]);
+                    string actualFinish = FormatDateTime(reader["ActualFinish"]);
+                    string worker = reader["WorkerFIO"] == DBNull.Value ? "—" : reader["WorkerFIO"].ToString();
+                    string client = reader["ClientFIO"].ToString();
+                    string phone = reader["ClientPhone"] == DBNull.Value ? "—" : reader["ClientPhone"].ToString();
+                    string car =
+                        $"{reader["Brand"]} {reader["Model"]}, {reader["Year"]}, {reader["RegPlate"]}";
+                    string description = reader["Description"] == DBNull.Value ? "" : reader["Description"].ToString();
+                    string total = Convert.ToDecimal(reader["TotalAmount"]).ToString("0.00", CultureInfo.InvariantCulture);
+
+                    lblHeader.Text =
+                        $"№ заказ-наряда: {reader["WorkOrderId"]}\r\n" +
+                        $"Создан: {createdAt}\r\n" +
+                        $"План. начало: {plannedStart}\r\n" +
+                        $"Факт. окончание: {actualFinish}\r\n" +
+                        $"Исполнитель: {worker}\r\n" +
+                        $"Клиент: {client}\r\n" +
+                        $"Телефон: {phone}\r\n" +
+                        $"Автомобиль: {car}\r\n" +
+                        $"Сумма: {total}\r\n" +
+                        $"Описание заявки: {description}";
+
+                    lblStatus.Text = "Статус: " +
+                        (reader["StatusName"] == DBNull.Value ? "—" : reader["StatusName"].ToString());
+                }
+            }
+        }
+
+        private static string FormatDateTime(object value)
+        {
+            if (value == null || value == DBNull.Value)
+                return "—";
+
+            return Convert.ToDateTime(value).ToString("dd.MM.yyyy HH:mm");
+        }
+
+        // =========================
+        // Позиции заказа
+        // =========================
+
+        private void SetupPositionsGrid()
+        {
+            dgvPositions.AutoGenerateColumns = true;
+            dgvPositions.ReadOnly = true;
+            dgvPositions.AllowUserToAddRows = false;
+            dgvPositions.AllowUserToDeleteRows = false;
+            dgvPositions.MultiSelect = false;
+            dgvPositions.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            dgvPositions.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+        }
+
+        private void LoadPositions()
+        {
+            const string sql = @"
+SELECT
+    1 AS SortOrder,
+    N'SERVICE' AS RowType,
+    wos.Id AS RowId,
+    N'Услуга' AS [Тип],
+    sc.Name AS [Наименование],
+    wos.Qty AS [Кол-во],
+    wos.Price AS [Цена],
+    (wos.Qty * wos.Price) AS [Итого]
+FROM dbo.WorkOrderService wos
+JOIN dbo.ServiceCatalog sc ON sc.Id = wos.ServiceId
+WHERE wos.WorkOrderId = @id
+
+UNION ALL
+
+SELECT
+    2 AS SortOrder,
+    N'MATERIAL' AS RowType,
+    wom.Id AS RowId,
+    N'Материал' AS [Тип],
+    mc.Name AS [Наименование],
+    wom.Qty AS [Кол-во],
+    wom.Price AS [Цена],
+    (wom.Qty * wom.Price) AS [Итого]
+FROM dbo.WorkOrderMaterial wom
+JOIN dbo.MaterialCatalog mc ON mc.Id = wom.MaterialId
+WHERE wom.WorkOrderId = @id
+ORDER BY SortOrder, [Наименование];";
+
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            using (var da = new SqlDataAdapter(cmd))
+            {
+                cmd.Parameters.AddWithValue("@id", _workOrderId);
+
+                var dt = new DataTable();
+                da.Fill(dt);
+
+                dgvPositions.DataSource = dt;
+
+                if (dgvPositions.Columns.Contains("SortOrder"))
+                    dgvPositions.Columns["SortOrder"].Visible = false;
+                if (dgvPositions.Columns.Contains("RowType"))
+                    dgvPositions.Columns["RowType"].Visible = false;
+                if (dgvPositions.Columns.Contains("RowId"))
+                    dgvPositions.Columns["RowId"].Visible = false;
+            }
+        }
+
+        // =========================
+        // Фото после
+        // =========================
+
+        private void SetupPhotosUi()
+        {
+            if (picPhotoAfterPreview != null)
+            {
+                picPhotoAfterPreview.SizeMode = PictureBoxSizeMode.Zoom;
+                picPhotoAfterPreview.BorderStyle = BorderStyle.FixedSingle;
+            }
+
+            if (openFileDialogPhotosAfter != null)
+            {
+                openFileDialogPhotosAfter.Multiselect = true;
+                openFileDialogPhotosAfter.Filter =
+                    "Изображения|*.jpg;*.jpeg;*.png;*.bmp;*.webp|Все файлы|*.*";
+                openFileDialogPhotosAfter.Title = "Выберите фото результата";
+            }
+
+            if (lstPhotosAfter != null)
+                lstPhotosAfter.SelectedIndexChanged += lstPhotosAfter_SelectedIndexChanged;
+        }
+
+        private void LoadPhotosAfter()
+        {
+            _photosAfter.Clear();
+            lstPhotosAfter.Items.Clear();
+            ClearPhotoAfterPreview();
+
+            const string sql = @"
+SELECT
+    Id,
+    FilePath,
+    Comment,
+    CreatedAt
+FROM dbo.WorkOrderPhoto
+WHERE WorkOrderId = @id
+ORDER BY Id DESC;";
+
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            {
+                cmd.Parameters.AddWithValue("@id", _workOrderId);
+                con.Open();
+
+                using (var reader = cmd.ExecuteReader())
+                {
+                    while (reader.Read())
+                    {
+                        var item = new PhotoAfterItem
+                        {
+                            Id = Convert.ToInt32(reader["Id"]),
+                            FilePath = reader["FilePath"].ToString(),
+                            Comment = reader["Comment"] == DBNull.Value ? "" : reader["Comment"].ToString(),
+                            CreatedAt = Convert.ToDateTime(reader["CreatedAt"])
+                        };
+
+                        _photosAfter.Add(item);
+                        lstPhotosAfter.Items.Add(item);
+                    }
+                }
+            }
+
+            if (lstPhotosAfter.Items.Count > 0)
+                lstPhotosAfter.SelectedIndex = 0;
+        }
+
+        private void lstPhotosAfter_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            if (lstPhotosAfter.SelectedItem is PhotoAfterItem item)
+                ShowPhotoAfter(item.FilePath);
+            else
+                ClearPhotoAfterPreview();
+        }
+
+        private void ShowPhotoAfter(string path)
+        {
+            try
+            {
+                ClearPhotoAfterPreview();
+
+                if (!File.Exists(path))
+                    return;
+
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read))
+                using (var img = Image.FromStream(fs))
+                {
+                    picPhotoAfterPreview.Image = new Bitmap(img);
+                }
+            }
+            catch
+            {
+                ClearPhotoAfterPreview();
+            }
+        }
+
+        private void ClearPhotoAfterPreview()
+        {
+            if (picPhotoAfterPreview.Image != null)
+            {
+                var old = picPhotoAfterPreview.Image;
+                picPhotoAfterPreview.Image = null;
+                old.Dispose();
+            }
+        }
+
+        private void btnAddPhotoAfter_Click(object sender, EventArgs e)
+        {
+            if (openFileDialogPhotosAfter.ShowDialog(this) != DialogResult.OK)
+                return;
+
+            try
+            {
+                string baseFolder = Path.Combine(
+                    Application.StartupPath,
+                    "WorkOrderPhotos",
+                    "wo_" + _workOrderId);
+
+                Directory.CreateDirectory(baseFolder);
+
+                using (var con = new SqlConnection(ConnStr))
+                {
+                    con.Open();
+
+                    foreach (string sourcePath in openFileDialogPhotosAfter.FileNames)
+                    {
+                        if (!File.Exists(sourcePath))
+                            continue;
+
+                        string ext = Path.GetExtension(sourcePath);
+                        string newFileName = Guid.NewGuid().ToString("N") + ext;
+                        string destPath = Path.Combine(baseFolder, newFileName);
+
+                        File.Copy(sourcePath, destPath, true);
+
+                        const string sql = @"
+INSERT INTO dbo.WorkOrderPhoto (WorkOrderId, BodyAreaId, PhotoType, FilePath, Comment, CreatedAt)
+VALUES (@workOrderId, NULL, 2, @filePath, NULL, SYSUTCDATETIME());";
+
+                        using (var cmd = new SqlCommand(sql, con))
+                        {
+                            cmd.Parameters.AddWithValue("@workOrderId", _workOrderId);
+                            cmd.Parameters.AddWithValue("@filePath", destPath);
+                            cmd.ExecuteNonQuery();
+                        }
+                    }
+                }
+
+                LoadPhotosAfter();
+                MessageBox.Show("Фото результата добавлены.", "Готово",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка добавления фото:\n" + ex.Message,
+                    "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void btnRemovePhotoAfter_Click(object sender, EventArgs e)
+        {
+            if (!(lstPhotosAfter.SelectedItem is PhotoAfterItem item))
+            {
+                MessageBox.Show("Выберите фото.");
+                return;
+            }
+
+            var res = MessageBox.Show(
+                "Удалить выбранное фото результата?",
+                "Подтверждение",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+
+            if (res != DialogResult.Yes)
+                return;
+
+            try
+            {
+                const string sql = @"DELETE FROM dbo.WorkOrderPhoto WHERE Id = @id;";
+
+                using (var con = new SqlConnection(ConnStr))
+                using (var cmd = new SqlCommand(sql, con))
+                {
+                    cmd.Parameters.AddWithValue("@id", item.Id);
+                    con.Open();
+                    cmd.ExecuteNonQuery();
+                }
+
+                if (File.Exists(item.FilePath))
+                {
+                    try { File.Delete(item.FilePath); }
+                    catch { }
+                }
+
+                LoadPhotosAfter();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка удаления фото:\n" + ex.Message,
+                    "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        // =========================
+        // Статусы
+        // =========================
+
+        private int? GetCurrentWorkOrderStatusId()
+        {
+            const string sql = @"
+SELECT TOP 1 StatusId
+FROM dbo.WorkOrder
+WHERE Id = @id;";
+
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            {
+                cmd.Parameters.AddWithValue("@id", _workOrderId);
+                con.Open();
+
+                object v = cmd.ExecuteScalar();
+                if (v == null || v == DBNull.Value)
+                    return null;
+
+                return Convert.ToInt32(v);
+            }
+        }
+
+        private void ApplyButtonsByStatus()
+        {
+            int? st = GetCurrentWorkOrderStatusId();
+            bool isDone = (st == 4);
+
+            if (btnCompleteWork != null)
+                btnCompleteWork.Enabled = !isDone;
+
+            if (btnInspection != null)
+                btnInspection.Enabled = !isDone;
+
+
+            if (btnAddPhotoAfter != null)
+                btnAddPhotoAfter.Enabled = !isDone;
+
+            if (btnRemovePhotoAfter != null)
+                btnRemovePhotoAfter.Enabled = !isDone;
+        }
+
+        // =========================
+        // Кнопки
+        // =========================
+
+        private void btnClose_Click(object sender, EventArgs e)
+        {
+            Close();
+        }
+
+        private void btnCompleteWork_Click(object sender, EventArgs e)
+        {
+            try
+            {
+                int? st = GetCurrentWorkOrderStatusId();
+                if (st == 4)
+                {
+                    MessageBox.Show("Заказ-наряд уже завершён.");
+                    return;
+                }
+
+                using (var con = new SqlConnection(ConnStr))
+                using (var cmd = new SqlCommand(@"
+BEGIN TRAN;
+
+UPDATE dbo.WorkOrder
+SET ActualFinish = SYSUTCDATETIME(),
+    StatusId = 4
+WHERE Id = @id;
+
+INSERT INTO dbo.WorkOrderStatusHistory (WorkOrderId, StatusId, ChangedAt, Comment, ChangedByUserId)
+VALUES (@id, 4, SYSUTCDATETIME(), N'Заказ завершён', @userId);
+
+COMMIT;", con))
+                {
+                    cmd.Parameters.AddWithValue("@id", _workOrderId);
+                    cmd.Parameters.AddWithValue("@userId", _userId);
+
+                    con.Open();
+                    cmd.ExecuteNonQuery();
+                }
+
+                MessageBox.Show("Работа завершена.", "Готово",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+
+                LoadHeaderAndStatus();
+                ApplyButtonsByStatus();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка при завершении заказа:\n" + ex.Message,
+                    "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void btnInspection_Click(object sender, EventArgs e)
+        {
+            try
+            {
+                const string sqlFind = @"
+SELECT TOP 1 Id
+FROM dbo.Inspection
+WHERE RequestId = (
+    SELECT RequestId FROM dbo.WorkOrder WHERE Id = @workOrderId
+);";
+
+                int inspectionId;
+
+                using (var con = new SqlConnection(ConnStr))
+                using (var cmd = new SqlCommand(sqlFind, con))
+                {
+                    cmd.Parameters.AddWithValue("@workOrderId", _workOrderId);
+                    con.Open();
+
+                    object v = cmd.ExecuteScalar();
+                    if (v == null || v == DBNull.Value)
+                    {
+                        MessageBox.Show("Осмотр для этого заказ-наряда не найден.");
+                        return;
+                    }
+
+                    inspectionId = Convert.ToInt32(v);
+                }
+
+                using (var con = new SqlConnection(ConnStr))
+                using (var cmd = new SqlCommand(@"
+BEGIN TRAN;
+
+UPDATE dbo.Inspection
+SET StatusId = 2
+WHERE Id = @inspectionId;
+
+INSERT INTO dbo.InspectionStatusHistory (InspectionId, StatusId, ChangedAt, Comment, ChangedByUserId)
+VALUES (@inspectionId, 2, SYSUTCDATETIME(), N'Осмотр выполнен', @userId);
+
+COMMIT;", con))
+                {
+                    cmd.Parameters.AddWithValue("@inspectionId", inspectionId);
+                    cmd.Parameters.AddWithValue("@userId", _userId);
+
+                    con.Open();
+                    cmd.ExecuteNonQuery();
+                }
+
+                MessageBox.Show("Осмотр отмечен.");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка осмотра:\n" + ex.Message);
+            }
+        }
+
+        private void btnMaterials_Click(object sender, EventArgs e)
+        {
+            MessageBox.Show(
+                "Здесь будет логика добавления материалов в заказ-наряд.",
+                "Материалы",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Information);
+        }
+
+        private void btnReport_Click(object sender, EventArgs e)
+        {
+            try
+            {
+                var sb = new StringBuilder();
+
+                sb.AppendLine("КАРТОЧКА ЗАКАЗ-НАРЯДА");
+                sb.AppendLine("========================================");
+                sb.AppendLine(lblHeader.Text);
+                sb.AppendLine(lblStatus.Text);
+                sb.AppendLine();
+
+                sb.AppendLine("ПОЗИЦИИ:");
+                sb.AppendLine("----------------------------------------");
+
+                foreach (DataGridViewRow row in dgvPositions.Rows)
+                {
+                    if (row.IsNewRow) continue;
+
+                    string type = row.Cells["Тип"].Value?.ToString() ?? "";
+                    string name = row.Cells["Наименование"].Value?.ToString() ?? "";
+                    string qty = row.Cells["Кол-во"].Value?.ToString() ?? "";
+                    string price = row.Cells["Цена"].Value?.ToString() ?? "";
+                    string total = row.Cells["Итого"].Value?.ToString() ?? "";
+
+                    sb.AppendLine($"{type}: {name}, Кол-во: {qty}, Цена: {price}, Итого: {total}");
+                }
+
+                sb.AppendLine();
+                sb.AppendLine("ФОТО ПОСЛЕ:");
+                sb.AppendLine("----------------------------------------");
+
+                foreach (var photo in _photosAfter)
+                    sb.AppendLine(photo.FilePath);
+
+                using (var sfd = new SaveFileDialog())
+                {
+                    sfd.Filter = "Текстовый файл (*.txt)|*.txt";
+                    sfd.FileName = $"WorkOrder_{_workOrderId}.txt";
+
+                    if (sfd.ShowDialog(this) != DialogResult.OK)
+                        return;
+
+                    File.WriteAllText(sfd.FileName, sb.ToString(), Encoding.UTF8);
+                }
+
+                MessageBox.Show("Отчёт сохранён.", "Готово",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка формирования отчёта:\n" + ex.Message,
+                    "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            ClearPhotoAfterPreview();
+            base.OnFormClosed(e);
+        }
+
+        // =========================
+        // Вспомогательное
+        // =========================
+
+        private sealed class PhotoAfterItem
+        {
+            public int Id { get; set; }
+            public string FilePath { get; set; }
+            public string Comment { get; set; }
+            public DateTime CreatedAt { get; set; }
+
+            public override string ToString()
+            {
+                return Path.GetFileName(FilePath);
+            }
+        }
+
+        private void btnAddService_Click(object sender, EventArgs e)
+        {
+            try
+            {
+                DataTable dt = ExecuteToDataTable(@"
+SELECT Id, Name, Price
+FROM dbo.ServiceCatalog
+ORDER BY Name;");
+
+                int? serviceId = SelectEntityFromTable(dt, "Выберите услугу");
+                if (serviceId == null) return;
+
+                DataRow[] found = dt.Select("Id = " + serviceId.Value);
+                if (found.Length == 0) return;
+
+                string serviceName = found[0]["Name"].ToString();
+                decimal price = Convert.ToDecimal(found[0]["Price"]);
+
+                string inputQty = Prompt.ShowDialog(
+                    $"Введите количество для услуги:\n{serviceName}",
+                    "Добавить услугу");
+
+                if (string.IsNullOrWhiteSpace(inputQty))
+                    return;
+
+                if (!decimal.TryParse(inputQty.Replace(',', '.'),
+                        NumberStyles.Any,
+                        CultureInfo.InvariantCulture,
+                        out decimal qty) || qty <= 0)
+                {
+                    MessageBox.Show("Введите корректное количество.");
+                    return;
+                }
+
+                using (var con = new SqlConnection(ConnStr))
+                using (var cmd = new SqlCommand(@"
+INSERT INTO dbo.WorkOrderService (WorkOrderId, ServiceId, Qty, Price)
+VALUES (@workOrderId, @serviceId, @qty, @price);", con))
+                {
+                    cmd.Parameters.AddWithValue("@workOrderId", _workOrderId);
+                    cmd.Parameters.AddWithValue("@serviceId", serviceId.Value);
+                    cmd.Parameters.AddWithValue("@qty", qty);
+                    cmd.Parameters.AddWithValue("@price", price);
+
+                    con.Open();
+                    cmd.ExecuteNonQuery();
+                }
+
+                LoadPositions();
+                LoadHeaderAndStatus();
+                MessageBox.Show("Услуга добавлена.");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка добавления услуги:\n" + ex.Message);
+            }
+        }
+
+        private void btnAddMaterial_Click(object sender, EventArgs e)
+        {
+            try
+            {
+                DataTable dt = ExecuteToDataTable(@"
+SELECT Id, Name, RetailPrice
+FROM dbo.MaterialCatalog
+ORDER BY Name;");
+
+                int? materialId = SelectEntityFromTable(dt, "Выберите материал");
+                if (materialId == null) return;
+
+                DataRow[] found = dt.Select("Id = " + materialId.Value);
+                if (found.Length == 0) return;
+
+                string materialName = found[0]["Name"].ToString();
+                decimal price = Convert.ToDecimal(found[0]["RetailPrice"]);
+
+                string inputQty = Prompt.ShowDialog(
+                    $"Введите количество для материала:\n{materialName}",
+                    "Добавить материал");
+
+                if (string.IsNullOrWhiteSpace(inputQty))
+                    return;
+
+                if (!decimal.TryParse(inputQty.Replace(',', '.'),
+                        NumberStyles.Any,
+                        CultureInfo.InvariantCulture,
+                        out decimal qty) || qty <= 0)
+                {
+                    MessageBox.Show("Введите корректное количество.");
+                    return;
+                }
+
+                using (var con = new SqlConnection(ConnStr))
+                {
+                    con.Open();
+
+                    using (var tr = con.BeginTransaction())
+                    {
+                        try
+                        {
+                            using (var cmd = new SqlCommand(@"
+INSERT INTO dbo.WorkOrderMaterial (WorkOrderId, MaterialId, Qty, Price)
+VALUES (@workOrderId, @materialId, @qty, @price);", con, tr))
+                            {
+                                cmd.Parameters.AddWithValue("@workOrderId", _workOrderId);
+                                cmd.Parameters.AddWithValue("@materialId", materialId.Value);
+                                cmd.Parameters.AddWithValue("@qty", qty);
+                                cmd.Parameters.AddWithValue("@price", price);
+                                cmd.ExecuteNonQuery();
+                            }
+
+                            using (var cmd = new SqlCommand(@"
+INSERT INTO dbo.StockMovement (MaterialId, MovementType, Qty, UnitPrice, Reason, WorkOrderId)
+VALUES (@materialId, 2, @qty, @price, N'Списание по заказ-наряду', @workOrderId);", con, tr))
+                            {
+                                cmd.Parameters.AddWithValue("@materialId", materialId.Value);
+                                cmd.Parameters.AddWithValue("@qty", qty);
+                                cmd.Parameters.AddWithValue("@price", price);
+                                cmd.Parameters.AddWithValue("@workOrderId", _workOrderId);
+                                cmd.ExecuteNonQuery();
+                            }
+
+                            tr.Commit();
+                        }
+                        catch
+                        {
+                            tr.Rollback();
+                            throw;
+                        }
+                    }
+                }
+
+                LoadPositions();
+                LoadHeaderAndStatus();
+                MessageBox.Show("Материал добавлен.");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка добавления материала:\n" + ex.Message);
+            }
+        }
+
+        private void btnDeletePosition_Click(object sender, EventArgs e)
+        {
+            if (dgvPositions.CurrentRow == null)
+            {
+                MessageBox.Show("Выберите строку.");
+                return;
+            }
+
+            string rowType = dgvPositions.CurrentRow.Cells["RowType"].Value?.ToString();
+            object rowIdObj = dgvPositions.CurrentRow.Cells["RowId"].Value;
+
+            if (string.IsNullOrWhiteSpace(rowType) || rowIdObj == null || rowIdObj == DBNull.Value)
+            {
+                MessageBox.Show("Не удалось определить выбранную строку.");
+                return;
+            }
+
+            int rowId = Convert.ToInt32(rowIdObj);
+
+            var res = MessageBox.Show(
+                "Удалить выбранную строку?",
+                "Подтверждение",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+
+            if (res != DialogResult.Yes)
+                return;
+
+            try
+            {
+                using (var con = new SqlConnection(ConnStr))
+                {
+                    con.Open();
+
+                    if (rowType == "SERVICE")
+                    {
+                        using (var cmd = new SqlCommand(
+                            "DELETE FROM dbo.WorkOrderService WHERE Id = @id;", con))
+                        {
+                            cmd.Parameters.AddWithValue("@id", rowId);
+                            cmd.ExecuteNonQuery();
+                        }
+                    }
+                    else if (rowType == "MATERIAL")
+                    {
+                        using (var tr = con.BeginTransaction())
+                        {
+                            try
+                            {
+                                decimal qty = Convert.ToDecimal(dgvPositions.CurrentRow.Cells["Кол-во"].Value);
+                                decimal price = Convert.ToDecimal(dgvPositions.CurrentRow.Cells["Цена"].Value);
+                                string materialName = dgvPositions.CurrentRow.Cells["Наименование"].Value.ToString();
+
+                                int materialId;
+                                using (var cmd = new SqlCommand(@"
+SELECT TOP 1 mc.Id
+FROM dbo.WorkOrderMaterial wom
+JOIN dbo.MaterialCatalog mc ON mc.Id = wom.MaterialId
+WHERE wom.Id = @id;", con, tr))
+                                {
+                                    cmd.Parameters.AddWithValue("@id", rowId);
+                                    materialId = Convert.ToInt32(cmd.ExecuteScalar());
+                                }
+
+                                using (var cmd = new SqlCommand(
+                                    "DELETE FROM dbo.WorkOrderMaterial WHERE Id = @id;", con, tr))
+                                {
+                                    cmd.Parameters.AddWithValue("@id", rowId);
+                                    cmd.ExecuteNonQuery();
+                                }
+
+                                using (var cmd = new SqlCommand(@"
+INSERT INTO dbo.StockMovement (MaterialId, MovementType, Qty, UnitPrice, Reason, WorkOrderId)
+VALUES (@materialId, 1, @qty, @price, N'Возврат на склад при удалении строки заказа', @workOrderId);", con, tr))
+                                {
+                                    cmd.Parameters.AddWithValue("@materialId", materialId);
+                                    cmd.Parameters.AddWithValue("@qty", qty);
+                                    cmd.Parameters.AddWithValue("@price", price);
+                                    cmd.Parameters.AddWithValue("@workOrderId", _workOrderId);
+                                    cmd.ExecuteNonQuery();
+                                }
+
+                                tr.Commit();
+                            }
+                            catch
+                            {
+                                tr.Rollback();
+                                throw;
+                            }
+                        }
+                    }
+                }
+
+                LoadPositions();
+                LoadHeaderAndStatus();
+                MessageBox.Show("Строка удалена.");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка удаления строки:\n" + ex.Message);
+            }
+        }
+
+        private int? SelectEntityFromTable(DataTable dt, string title)
+        {
+            using (var f = new Form())
+            {
+                f.Text = title;
+                f.StartPosition = FormStartPosition.CenterParent;
+                f.Width = 500;
+                f.Height = 400;
+                f.FormBorderStyle = FormBorderStyle.FixedDialog;
+                f.MinimizeBox = false;
+                f.MaximizeBox = false;
+
+                var list = new ListBox
+                {
+                    Dock = DockStyle.Top,
+                    Height = 300
+                };
+
+                foreach (DataRow row in dt.Rows)
+                {
+                    list.Items.Add(new SelectItem
+                    {
+                        Id = Convert.ToInt32(row["Id"]),
+                        Name = row["Name"].ToString()
+                    });
+                }
+
+                var btnOk = new Button
+                {
+                    Text = "ОК",
+                    Left = 290,
+                    Top = 315,
+                    Width = 80,
+                    DialogResult = DialogResult.OK
+                };
+
+                var btnCancel = new Button
+                {
+                    Text = "Отмена",
+                    Left = 380,
+                    Top = 315,
+                    Width = 80,
+                    DialogResult = DialogResult.Cancel
+                };
+
+                f.Controls.Add(list);
+                f.Controls.Add(btnOk);
+                f.Controls.Add(btnCancel);
+
+                f.AcceptButton = btnOk;
+                f.CancelButton = btnCancel;
+
+                if (f.ShowDialog(this) == DialogResult.OK && list.SelectedItem is SelectItem item)
+                    return item.Id;
+
+                return null;
+            }
+        }
+        private DataTable ExecuteToDataTable(string sql)
+        {
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            using (var da = new SqlDataAdapter(cmd))
+            {
+                var dt = new DataTable();
+                da.Fill(dt);
+                return dt;
+            }
+        }
+        private sealed class SelectItem
+        {
+            public int Id { get; set; }
+            public string Name { get; set; }
+
+            public override string ToString()
+            {
+                return Name;
+            }
+        }
+
+        private void LoadPlannedFinish()
+        {
+            const string sql = @"
+SELECT PlannedFinish
+FROM dbo.WorkOrder
+WHERE Id = @id;";
+
+            using (var con = new SqlConnection(ConnStr))
+            using (var cmd = new SqlCommand(sql, con))
+            {
+                cmd.Parameters.AddWithValue("@id", _workOrderId);
+                con.Open();
+
+                object v = cmd.ExecuteScalar();
+
+                if (v != null && v != DBNull.Value)
+                {
+                    dtpPlannedFinish.Value = Convert.ToDateTime(v);
+                    dtpPlannedFinish.Enabled = false;
+
+                    if (btnSavePlannedFinish != null)
+                        btnSavePlannedFinish.Enabled = false;
+                }
+                else
+                {
+                    dtpPlannedFinish.Value = DateTime.Now.AddDays(1);
+                    dtpPlannedFinish.Enabled = true;
+
+                    if (btnSavePlannedFinish != null)
+                        btnSavePlannedFinish.Enabled = true;
+                }
+            }
+        }
+        private void SetupPlannedFinishPicker()
+        {
+            if (dtpPlannedFinish == null) return;
+
+            dtpPlannedFinish.Format = DateTimePickerFormat.Custom;
+            dtpPlannedFinish.CustomFormat = "dd.MM.yyyy HH:mm";
+            dtpPlannedFinish.ShowUpDown = true;
+        }
+        private void btnSavePlannedFinish_Click(object sender, EventArgs e)
+        {
+            try
+            {
+                if (dtpPlannedFinish == null)
+                    return;
+
+                using (var con = new SqlConnection(ConnStr))
+                using (var cmd = new SqlCommand(@"
+UPDATE dbo.WorkOrder
+SET PlannedFinish = @plannedFinish
+WHERE Id = @id;", con))
+                {
+                    cmd.Parameters.AddWithValue("@plannedFinish", dtpPlannedFinish.Value);
+                    cmd.Parameters.AddWithValue("@id", _workOrderId);
+
+                    con.Open();
+                    cmd.ExecuteNonQuery();
+                }
+
+                dtpPlannedFinish.Enabled = false;
+                btnSavePlannedFinish.Enabled = false;
+
+                LoadHeaderAndStatus();
+
+                MessageBox.Show("Плановая дата окончания сохранена.");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Ошибка сохранения плановой даты:\n" + ex.Message);
+            }
+        }
+    }
+
+}
